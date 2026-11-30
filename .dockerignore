@@ -30,3 +30,7 @@ htmlcov
 .mypy_cache
 .coverage
 *.log
+
+# Home-server runtime files
+/state/
+/secrets/

@@ -1,30 +1,43 @@
+x-runtime: &runtime
+  build: .
+  working_dir: /state
+  init: true
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+
 services:
   tennis:
-    build: .
-    container_name: kalshi-tennis
-    env_file:
-      - .env
+    <<: *runtime
+    env_file: .env
     environment:
-      PYTHONUNBUFFERED: "1"
-      PYTHONUTF8: "1"
-      PYTHONDONTWRITEBYTECODE: "1"
       BOT_STRATEGY: ${BOT_STRATEGY:-tennis}
-      BOT_LIVE: ${BOT_LIVE:-true}
+      BOT_LIVE: ${BOT_LIVE:-false}
       BOT_LOOP: ${BOT_LOOP:-true}
       BOT_INTERVAL: ${BOT_INTERVAL:-30}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
-      - ./logs:/app/logs
-      # Project root as a separate path so the entrypoint can find either
-      # kalshi_private_key.pem or kalshi_private_key. Binding a missing *file*
-      # on Docker Desktop for Windows creates a directory instead.
-      - type: bind
-        source: .
-        target: /host-project
-        read_only: true
-    restart: unless-stopped
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "5"
+      - ./state:/state
+      - ./logs:/state/logs
+      - ./secrets:/run/kalshi:ro
+
+  dashboard:
+    <<: *runtime
+    profiles: [dashboard]
+    command: ["dashboard"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-}
+      TRADE_LOG_BACKEND: ${TRADE_LOG_BACKEND:-}
+      TRADE_LOG_PATH: ${TRADE_LOG_PATH:-}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
+      DASHBOARD_COOKIE_SECURE: ${DASHBOARD_COOKIE_SECURE:-true}
+      DASHBOARD_PUBLIC_URL: ${DASHBOARD_PUBLIC_URL:-}
+      KEYS_ENCRYPTION_KEY: ${KEYS_ENCRYPTION_KEY:-}
+      KALSHI_BASE_URL: ${KALSHI_BASE_URL:-https://api.elections.kalshi.com}
+    volumes:
+      - ./state:/state
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8080}:8080"
