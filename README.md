@@ -55,62 +55,30 @@ python cli.py dashboard
 
 ---
 
-## Docker (tennis bot, always-on)
+## Run the tennis worker on a home server
 
-Keeps the tennis loop running in a container (`restart: unless-stopped`). The **host still has to stay awake** — sleep on the PC pauses Docker Desktop too. For overnight trading, run this on a VPS.
+Use Docker Engine with the Compose plugin. From the project directory, prepare the runtime files once on a fresh installation.
 
-```bash
-# 1. Env + Kalshi RSA key in the project root
-copy env.template .env          # Windows
-# cp env.template .env          # macOS / Linux
-# fill in KALSHI_API_KEY, BOT_LIVE=true, BOT_INTERVAL=30
+```sh
+umask 077
+mkdir -p secrets state logs
+cp env.template .env
+```
 
-# Private key: kalshi_private_key.pem or kalshi_private_key (no extension)
-# in the project root. Or set KALSHI_PRIVATE_KEY to the PEM body instead.
+Set `KALSHI_API_KEY` in `.env` to the Kalshi API key ID. Save its matching PEM as `secrets/kalshi_private_key.pem` and run `chmod 600 .env secrets/kalshi_private_key.pem`. The extensionless name `secrets/kalshi_private_key` also works. Compose loads `.env` at startup and mounts the key directory read-only. The tennis strategy only needs Kalshi credentials. SofaScore needs no account.
 
-# 2. Build and run in the background
-docker compose up -d --build
+Leave `BOT_LIVE=false` for a dry run. The worker reads current scores and can read the Kalshi account in this mode. To enable real orders later, explicitly set `BOT_LIVE=true` and recreate the worker with `docker compose up -d tennis`.
 
-# 3. Follow logs
+```sh
+docker compose up -d --build tennis
 docker compose logs -f tennis
 ```
 
-Stop with `docker compose down`. Override flags in `.env`:
+The worker polls every 30 seconds by default and restarts when Docker restarts. Set `BOT_INTERVAL` to change the polling interval. Inspect the journal with `docker compose run --rm tennis tennis-report`. Stop the services with `docker compose --profile dashboard down`.
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `KALSHI_API_KEY` | — | Kalshi API key ID |
-| `KALSHI_PRIVATE_KEY_PATH` | auto | Whichever of `kalshi_private_key.pem` / `kalshi_private_key` exists in the project root |
-| `KALSHI_PRIVATE_KEY` | — | Optional PEM body (no key file needed) |
-| `BOT_STRATEGY` | `tennis` | `tennis`, `safe-compounder`, or `directional` |
-| `BOT_LIVE` | `true` | `true` places real orders |
-| `BOT_LOOP` | `true` | Keep cycling |
-| `BOT_INTERVAL` | `30` | Seconds between cycles. Fractions and `0` are allowed; the loop still waits at least 1s, and backs off after errors, HTTP 429s, or SofaScore blocks |
-| `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
+SQLite databases and relative journal paths persist in `./state/`. File logs go to `./logs/`. Keep these directories when rebuilding. On an existing install, keep your current `.env`, review `BOT_LIVE`, and move any project-root PEM into `secrets/`. If the old container has a SQLite journal, stop it and copy the database and any SQLite sidecar files from its working directory into `state/` before removing or recreating it.
 
-Logs are written to stdout and, unless `ENABLE_FILE_LOGGING=false`, to `./logs` on the host.
-
----
-
-## Railway (worker, no public port)
-
-The same image runs as a Railway worker. It does not listen on a port (`railway.json` sets the Dockerfile builder and `restartPolicyType: ALWAYS`, and the image does not `EXPOSE` one). There is no health check. Configuration is environment variables only — do not bake a `.env` or a private key into the image.
-
-Set these on the service:
-
-| Variable | Required | Meaning |
-|---|---|---|
-| `KALSHI_API_KEY` | unless using dashboard accounts | Kalshi API key ID |
-| `KALSHI_PRIVATE_KEY` | unless using dashboard accounts | Full PEM. Real newlines or a single line with `\n` both work; a surrounding pair of quotes is stripped |
-| `BOT_STRATEGY` | no | `tennis` (default), `safe-compounder`, or `directional` |
-| `BOT_LIVE` | no | `true` places real orders |
-| `BOT_LOOP` | no | `true` (default) keeps cycling |
-| `BOT_INTERVAL` | no | Seconds between cycles. `0` or `0.5` are valid. The process still pauses at least 1 second, and after a failed cycle, a Kalshi 429, or a SofaScore block/403 the wait doubles up to 60 seconds |
-| `LOG_LEVEL` | no | `INFO` |
-| `ENABLE_FILE_LOGGING` | no | Set `false` on Railway. Logs always go to stdout, which Railway collects |
-| `KALSHI_BASE_URL` | no | Leave unset unless you mean to override the production host |
-
-`KALSHI_PRIVATE_KEY_PATH` is unnecessary when `KALSHI_PRIVATE_KEY` is set. Do not commit the PEM. To use only accounts pasted in the dashboard, leave both key variables empty and set `KEYS_ENCRYPTION_KEY` and `DATABASE_URL` on this service as well as on the dashboard.
+### Live scores and the trading cycle
 
 Live set scores come from SofaScore first. The client impersonates a current Chrome (curl_cffi), sends `Accept`, `Accept-Language`, `Origin`, and `Referer` for `https://www.sofascore.com`, and tries `api.sofascore.com`, then `www.sofascore.com/api/v1`, then `api.sofascore.app`. It does not set its own User-Agent, because that fingerprint has to match the impersonated browser. A datacenter IP is often still answered with HTTP 403 `reason: challenge` (Cloudflare Turnstile) on every host; TLS impersonation alone did not return the live JSON from a datacenter VM. Set `SOFASCORE_PROXY_URL` to an HTTP or SOCKS proxy on a residential or ISP address when that happens. The proxy is used only for SofaScore. After a 403 the worker stops calling SofaScore for 30 seconds, doubling up to 5 minutes, and keeps reading ESPN every cycle until SofaScore is retried. Each cycle logs `scores: SofaScore (N live)` or `scores: ESPN (N live)`. If both fail, the cycle logs that and does not open new trades from a missing or leftover score list.
 
@@ -132,7 +100,7 @@ Accounts can also be pasted on the dashboard Accounts page. Those are stored enc
 
 ### Journal, report, dashboard
 
-Every entry decision, order, stop, take-profit, and settlement is appended to a journal, tagged with the account name. `DATABASE_URL` starting with `postgres://` or `postgresql://` (what Railway injects for its Postgres) selects Postgres. A `sqlite://` URL uses SQLite. `TRADE_LOG_BACKEND=jsonl` writes `TRADE_LOG_PATH` (default `tennis_journal.jsonl`) instead.
+Every entry decision, order, stop, take-profit, and settlement is appended to a journal, tagged with the account name. `DATABASE_URL` starting with `postgres://` or `postgresql://` selects Postgres. A `sqlite://` URL uses SQLite. `TRADE_LOG_BACKEND=jsonl` writes `TRADE_LOG_PATH` (default `tennis_journal.jsonl`) instead.
 
 ```bash
 python cli.py tennis-report                  # win rate, avg entry, PnL by rule, implied edge
@@ -142,31 +110,17 @@ DASHBOARD_PASSWORD=choose-one python cli.py tennis-dashboard
 
 The settled edge is the realized win rate on contracts held to settlement minus the average entry price. Positive means those entries won more often than the price implied.
 
-### Dashboard service on Railway
+### Optional journal dashboard
 
-Add a second service in the same Railway project from this repo. Leave the trading service as a worker (`BOT_MODE` unset). On the new service:
+Set `DASHBOARD_PASSWORD` in `.env`. For local HTTP, set `DASHBOARD_COOKIE_SECURE=false`. Start the dashboard with the worker:
 
-| Variable | Required | Meaning |
-|---|---|---|
-| `BOT_MODE` | yes | `dashboard`. The image entrypoint then runs `python -m src.journal.web` and does not look for a Kalshi key |
-| `DATABASE_URL` | yes | The same Postgres URL the worker uses. Add it as a variable reference to the Postgres plugin |
-| `DASHBOARD_PASSWORD` | yes | Login password. The process refuses to serve the journal or accounts when this is empty |
-| `KEYS_ENCRYPTION_KEY` | for Accounts | Fernet key. Required on this service and on the worker, with the same value. Without it, key storage does not start |
-| `DASHBOARD_COOKIE_SECURE` | no | Default `true` (Secure session cookie). The local `tennis-dashboard` command turns it off for localhost HTTP |
-| `DASHBOARD_PUBLIC_URL` | no | Public origin, for example `https://your-dashboard.up.railway.app`. Always accepted as the form Origin when Railway's `Host` header is the internal upstream |
-| `PORT` | automatic | Railway sets this. The server binds `0.0.0.0:$PORT` |
-
-Generate the encryption key locally and paste it into Railway. Do not commit it:
-
-```bash
-python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```sh
+docker compose --profile dashboard up -d --build
 ```
 
-Give that service a public domain. Optional health check path: `/healthz` (no journal data, no password). Do not set `BOT_MODE=dashboard` on the trading service.
+Open the dashboard on the server at `http://127.0.0.1:8080`. From another machine, use `ssh -L 8080:127.0.0.1:8080 user@home-server` and open that same address. Set `DASHBOARD_PORT` to change the host port. The dashboard reads the worker's journal and exposes a liveness endpoint at `/healthz`.
 
-If the service start command replaces the image entrypoint entirely, set it to `python -m src.journal.web`. If Railway passes the start command through the entrypoint, `dashboard` is enough. The journal page shows open positions, recent decisions and trades, win rate, cumulative PnL (Chart.js), PnL by entry rule, and the last cycle time for each account. It cannot place orders.
-
-Login is a password form. The session cookie is HttpOnly, SameSite=Strict, and Secure in production. Every form includes a CSRF token. Responses use `Referrer-Policy: same-origin` so the browser does not send `Origin: null`. A literal `null` origin is still accepted only when `Sec-Fetch-Site` is `same-origin` or absent. After 8 failed logins from the same address within 10 minutes, further attempts are rejected for that window. Behind Railway, the browser Origin is the public URL and `Host` is often the private upstream. The login check also accepts `X-Forwarded-Proto` plus the first `X-Forwarded-Host`, and `DASHBOARD_PUBLIC_URL` when you set it. The process trusts those forwarded headers (`forwarded_allow_ips=*`) because the edge proxy is the only public path. A mismatch is logged at warning with the Origin, Host, and X-Forwarded-Host, and not the password or cookie.
+The default SQLite setup supports the journal, reports and dashboard. To manage encrypted accounts from the dashboard, set a Postgres `DATABASE_URL` and a shared `KEYS_ENCRYPTION_KEY` in `.env`. Generate the key with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Keep it with your database backup.
 
 The Accounts page (same login) accepts a name, an API key ID, and a private key PEM. Kalshi issues both Ed25519 (the default in the dashboard) and RSA keys; the signer uses Ed25519 or RSA-PSS with SHA-256 to match the key. The Test connection result includes the error text, without the private key. The private key is encrypted with `KEYS_ENCRYPTION_KEY` and written to Postgres. The page then shows the key ID and the last four characters of the key body, never the PEM, and the process does not log the key. Buttons on that page enable or disable the account, switch it between dry run and live, test the connection (a read-only balance call), and delete it. New accounts default to dry run. A stored account places real orders only when its toggle is Live and the worker is running with `BOT_LIVE=true`. The worker reads enabled stored accounts on every cycle, so saving a key does not require a redeploy. Set `KEYS_ENCRYPTION_KEY` and `DATABASE_URL` on the worker too. With both set, the worker can start with no `KALSHI_PRIVATE_KEY`; it uses the enabled dashboard accounts. If the encryption key is missing, the worker keeps trading the environment accounts and skips the database keys. A stored account whose name matches an environment account is skipped.
 

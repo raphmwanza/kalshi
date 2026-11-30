@@ -209,3 +209,7 @@ secrets.yaml
 *.pem
 *.key
 .env*
+
+# Home-server runtime files
+/state/
+/secrets/

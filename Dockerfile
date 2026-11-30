@@ -13,7 +13,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
 COPY cli.py beast_mode_bot.py beast_mode_dashboard.py ./
 COPY src ./src
 COPY docker-entrypoint.sh ./
@@ -22,4 +22,4 @@ RUN chmod +x docker-entrypoint.sh \
     && pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir .
 
-ENTRYPOINT ["./docker-entrypoint.sh"]
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
