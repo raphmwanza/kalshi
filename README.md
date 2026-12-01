@@ -65,7 +65,7 @@ mkdir -p secrets state logs
 cp env.template .env
 ```
 
-Set `KALSHI_API_KEY` in `.env` to the Kalshi API key ID. Save its matching PEM as `secrets/kalshi_private_key.pem` and run `chmod 600 .env secrets/kalshi_private_key.pem`. The extensionless name `secrets/kalshi_private_key` also works. Compose loads `.env` at startup and mounts the key directory read-only. The tennis strategy only needs Kalshi credentials. SofaScore needs no account.
+Set `KALSHI_API_KEY` in `.env` to the Kalshi API key ID and set `POSTGRES_PASSWORD` to a strong random password containing only letters and digits (so it is safe in the database URL). Save its matching PEM as `secrets/kalshi_private_key.pem` and run `chmod 600 .env secrets/kalshi_private_key.pem`. The extensionless name `secrets/kalshi_private_key` also works. Compose loads `.env` at startup and mounts the key directory read-only. SofaScore needs no account.
 
 Leave `BOT_LIVE=false` for a dry run. The worker reads current scores and can read the Kalshi account in this mode. To enable real orders later, explicitly set `BOT_LIVE=true` and recreate the worker with `docker compose up -d tennis`.
 
@@ -76,7 +76,7 @@ docker compose logs -f tennis
 
 The worker polls every 30 seconds by default and restarts when Docker restarts. Set `BOT_INTERVAL` to change the polling interval. Inspect the journal with `docker compose run --rm tennis tennis-report`. Stop the services with `docker compose --profile dashboard down`.
 
-SQLite databases and relative journal paths persist in `./state/`. File logs go to `./logs/`. Keep these directories when rebuilding. On an existing install, keep your current `.env`, review `BOT_LIVE`, and move any project-root PEM into `secrets/`. If the old container has a SQLite journal, stop it and copy the database and any SQLite sidecar files from its working directory into `state/` before removing or recreating it.
+Postgres data persists in the `postgres_data` Docker volume; back it up and do not remove the volume when rebuilding. File logs go to `./logs/`. Existing SQLite journals in `./state/` are not automatically migrated to Postgres; retain them for historical records. Changing `POSTGRES_PASSWORD` after initial creation also requires changing the database user's password inside Postgres.
 
 ### Live scores and the trading cycle
 
@@ -120,7 +120,7 @@ docker compose --profile dashboard up -d --build
 
 Open the dashboard on the server at `http://127.0.0.1:8080`. From another machine, use `ssh -L 8080:127.0.0.1:8080 user@home-server` and open that same address. Set `DASHBOARD_PORT` to change the host port. The dashboard reads the worker's journal and exposes a liveness endpoint at `/healthz`.
 
-The default SQLite setup supports the journal, reports and dashboard. To manage encrypted accounts from the dashboard, set a Postgres `DATABASE_URL` and a shared `KEYS_ENCRYPTION_KEY` in `.env`. Generate the key with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Keep it with your database backup.
+Docker Compose connects the worker and dashboard to its Postgres database. To manage encrypted accounts from the dashboard, set a shared `KEYS_ENCRYPTION_KEY` in `.env`. Generate the key with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Keep it with your database backup.
 
 The Accounts page (same login) accepts a name, an API key ID, and a private key PEM. Kalshi issues both Ed25519 (the default in the dashboard) and RSA keys; the signer uses Ed25519 or RSA-PSS with SHA-256 to match the key. The Test connection result includes the error text, without the private key. The private key is encrypted with `KEYS_ENCRYPTION_KEY` and written to Postgres. The page then shows the key ID and the last four characters of the key body, never the PEM, and the process does not log the key. Buttons on that page enable or disable the account, switch it between dry run and live, test the connection (a read-only balance call), and delete it. New accounts default to dry run. A stored account places real orders only when its toggle is Live and the worker is running with `BOT_LIVE=true`. The worker reads enabled stored accounts on every cycle, so saving a key does not require a redeploy. Set `KEYS_ENCRYPTION_KEY` and `DATABASE_URL` on the worker too. With both set, the worker can start with no `KALSHI_PRIVATE_KEY`; it uses the enabled dashboard accounts. If the encryption key is missing, the worker keeps trading the environment accounts and skips the database keys. A stored account whose name matches an environment account is skipped.
 

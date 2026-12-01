@@ -10,15 +10,34 @@ x-runtime: &runtime
       max-file: "5"
 
 services:
+  database:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: kalshi
+      POSTGRES_USER: kalshi
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kalshi -d kalshi"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
   tennis:
     <<: *runtime
     env_file: .env
     environment:
+      DATABASE_URL: postgresql://kalshi:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@database:5432/kalshi
       BOT_STRATEGY: ${BOT_STRATEGY:-tennis}
       BOT_LIVE: ${BOT_LIVE:-false}
       BOT_LOOP: ${BOT_LOOP:-true}
       BOT_INTERVAL: ${BOT_INTERVAL:-30}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      database:
+        condition: service_healthy
     volumes:
       - ./state:/state
       - ./logs:/state/logs
@@ -29,7 +48,7 @@ services:
     profiles: [dashboard]
     command: ["dashboard"]
     environment:
-      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_URL: postgresql://kalshi:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@database:5432/kalshi
       TRADE_LOG_BACKEND: ${TRADE_LOG_BACKEND:-}
       TRADE_LOG_PATH: ${TRADE_LOG_PATH:-}
       DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
@@ -37,7 +56,13 @@ services:
       DASHBOARD_PUBLIC_URL: ${DASHBOARD_PUBLIC_URL:-}
       KEYS_ENCRYPTION_KEY: ${KEYS_ENCRYPTION_KEY:-}
       KALSHI_BASE_URL: ${KALSHI_BASE_URL:-https://api.elections.kalshi.com}
+    depends_on:
+      database:
+        condition: service_healthy
     volumes:
       - ./state:/state
     ports:
       - "127.0.0.1:${DASHBOARD_PORT:-8080}:8080"
+
+volumes:
+  postgres_data:
