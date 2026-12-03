@@ -71,6 +71,7 @@ from src.clients.sofascore_client import (
     parse_skip_rounds,
     players_share_surname,
 )
+from src.clients.tennis_funding import fund_tennis_buy
 from src.utils.kalshi_fees import buy_debit_dollars, taker_fee_dollars
 from src.utils.market_prices import get_market_prices, is_tradeable_market
 
@@ -1560,6 +1561,9 @@ class TennisSet3Strategy:
             return
 
         try:
+            if os.environ.get("TENNIS_AUTO_FUND_ACCOUNT") == self.account_name:
+                required = count * price_cents + round(100 * taker_fee_dollars(count, price_cents / 100))
+                await fund_tennis_buy(self.client, market, required)
             order_kwargs = dict(
                 ticker=ticker,
                 client_order_id=client_order_id,

@@ -499,9 +499,24 @@ class KalshiClient(TradingLoggerMixin):
             f"Pagination for {endpoint} still had a cursor after {self.max_list_pages} pages"
         )
     
-    async def get_balance(self) -> Dict[str, Any]:
+    async def get_balance(self, exchange_index: Optional[int] = None) -> Dict[str, Any]:
         """Get account balance."""
-        return await self._make_authenticated_request("GET", "/trade-api/v2/portfolio/balance")
+        params = {"exchange_index": exchange_index} if exchange_index is not None else {}
+        return await self._make_authenticated_request("GET", "/trade-api/v2/portfolio/balance", params=params)
+
+    async def transfer_to_tennis(self, cents: int, transfer_id: str) -> Dict[str, Any]:
+        """Move primary Predictions cash from Default to Tennis in centicents."""
+        if type(cents) is not int or cents <= 0:
+            raise ValueError("Transfer amount must be positive whole cents")
+        data = {
+            "source": "event_contract", "destination": "event_contract",
+            "source_exchange_shard": 0, "destination_exchange_shard": 3,
+            "amount": cents * 100, "client_transfer_id": transfer_id,
+        }
+        return await self._request_once(
+            "POST", "/trade-api/v2/portfolio/intra_exchange_instance_transfer",
+            None, data, True,
+        )
     
     async def get_positions(
         self,
