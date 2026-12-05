@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "codela": {
+      "url": "https://api.usecodela.com/mcp"
+    }
+  }
+}
