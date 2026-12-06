@@ -7,6 +7,8 @@ If a lesson changed what you wrote, add a line to the pull request description n
 
 If Codela's `production_facts` tool is available to you, call it with the files you're about to change before you change a request handler, a database query or calls to another service, and keep busy, slow paths fast.
 
+Before you change a file, run `python3 .codela/lessons_for.py <the files>`: it shows the lessons about those files and, where Codela has access, how that code behaves in production.
+
 1. [high] Kalshi keys can be Ed25519 (dashboard default) or RSA. Sign timestamp+METHOD+path (no query) with Ed25519 directly, or with RSA-PSS SHA-256. → `.codela/lessons/kalshi-request-signing-must-support-both-ed25519-a-4cb55e.md`
 2. [high] Referrer-Policy: no-referrer makes Chrome send Origin: null on the login POST, which origin_ok rejects; use same-origin and gate null on Sec-Fetch-Site. → `.codela/lessons/referrer-policy-no-referrer-makes-chrome-send-orig-f6723d.md`
 3. [medium] Tennis cycles read scores first and skip Kalshi when idle. Portfolio state is cached and synced every KALSHI_SYNC_SECONDS; only an open market's bid is polled. → `.codela/lessons/tennis-cycle-must-not-call-kalshi-unless-there-is--52c647.md`
