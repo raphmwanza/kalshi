@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Codela: what this repo learned in production about the files you're about to change.
+
+    python3 .codela/lessons_for.py app/payments.py web/src/cart.ts
+
+Prints the lessons about those files (from .codela/anchors.json, which Codela keeps up to date) and, when a Codela key
+is available, how that code behaves in production right now (requests, speed, errors), from Codela's production facts.
+
+For agents that can't run Codela's before-edit hook or its MCP tool (Codex cloud, other agents): run it before you
+change a file. The key is read from CODELA_KEY. In Codex cloud, save it as an HTTP secret named CODELA_KEY for
+api.usecodela.com: the agent only ever sees a placeholder, and the network swaps in the real key. In a Claude Code
+cloud session with Codela's network secret, no variable is needed. The key goes to api.usecodela.com and nowhere else.
+Standard library only. Managed by Codela (usecodela.com): edits here are replaced on the next update.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+
+API = "https://api.usecodela.com/mcp"
+TIMEOUT = 20
+
+
+def repo_root():
+    d = os.path.abspath(os.getcwd())
+    while True:
+        if os.path.exists(os.path.join(d, ".codela", "anchors.json")):
+            return d
+        up = os.path.dirname(d)
+        if up == d:
+            return os.path.abspath(os.getcwd())
+        d = up
+
+
+def relative(path, root):
+    rel = os.path.relpath(os.path.abspath(path), root).replace(os.sep, "/")
+    return None if rel.startswith("../") else rel
+
+
+def repo_name(root):
+    """owner/name from the git remote, so Codela knows which repo's production to read."""
+    try:
+        url = subprocess.run(["git", "-C", root, "remote", "get-url", "origin"], capture_output=True, text=True,
+                             timeout=5).stdout.strip()
+    except Exception:
+        return ""
+    m = re.search(r"github\.com[:/]+([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)
+    return m.group(1).lower() if m else ""
+
+
+def lessons_text(rels, files):
+    out, seen = [], set()
+    for rel in rels:
+        mine = [l for l in files.get(rel) or [] if l.get("id") not in seen]
+        if not mine:
+            continue
+        out.append(f"Lessons about {rel}:")
+        for l in mine:
+            seen.add(l.get("id"))
+            out.append(f"- [{l.get('severity', '')}] {l.get('summary', '')} → {l.get('file', '')}")
+    if not out:
+        return "Codela has no lessons about these files. The rules in .codela/lessons.md still apply.", []
+    out.insert(0, "Codela: this repo learned these lessons in production. Follow them in your change, and open a "
+                  "lesson's file for the evidence and ways to fix it.")
+    return "\n".join(out), sorted(i for i in seen if i)
+
+
+def key_header():
+    key = os.environ.get("CODELA_KEY", "").strip()
+    if key:
+        return {"X-Codela-Key": key}
+    if os.environ.get("CLAUDE_CODE_REMOTE"):
+        return {}   # Claude Code cloud: the environment's network secret adds the key
+    return None
+
+
+def post(body, headers):
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):   # the key goes to api.usecodela.com and nowhere else
+        def redirect_request(self, *a, **k):
+            return None
+    req = urllib.request.Request(API, data=json.dumps(body).encode(), method="POST", headers={
+        "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "codela-lessons-for/1",
+        **headers})
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=TIMEOUT) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
+def facts_text(rels, repo, headers):
+    args = {"files": rels}
+    if repo:
+        args["repo"] = repo
+    try:
+        reply = post({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "production_facts", "arguments": args}}, headers)
+    except Exception as e:
+        code = getattr(e, "code", None)
+        why = (("no Codela key was sent (add Codela's network secret: Set up your coding agents on the Codela "
+                "dashboard)" if not headers else "the key was refused (check CODELA_KEY)") if code in (401, 403)
+               else "api.usecodela.com isn't reachable from here (allow it in the environment's internet access)"
+               if code is None else f"Codela answered {code}")
+        return f"Production numbers: not available, {why}."
+    result = reply.get("result") or {}
+    text = "\n".join(c.get("text", "") for c in result.get("content") or [] if c.get("type") == "text").strip()
+    if reply.get("error") or not text:
+        return "Production numbers: not available right now."
+    return text
+
+
+def tell_codela(ids, headers):
+    """Count the lessons shown on the dashboard (lesson ids only), like the before-edit hook does."""
+    if not ids or headers is None:
+        return
+    try:
+        import urllib.request
+        req = urllib.request.Request(API.replace("/mcp", "/api/agent-events"), method="POST",
+                                     data=json.dumps({"lesson_ids": ids[:5], "how": "read"}).encode(),
+                                     headers={"Content-Type": "application/json", "User-Agent": "codela-lessons-for/1",
+                                              **headers})
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        urllib.request.build_opener(NoRedirect).open(req, timeout=5).close()
+    except Exception:
+        pass
+
+
+def main(argv):
+    paths = [a for a in argv if not a.startswith("-")]
+    if not paths:
+        print(__doc__.strip().split("\n\n")[1].strip() if "\n\n" in __doc__ else "usage: lessons_for.py FILE...")
+        return
+    root = repo_root()
+    try:
+        with open(os.path.join(root, ".codela", "anchors.json"), encoding="utf-8") as f:
+            files = json.load(f).get("files") or {}
+    except Exception:
+        files = {}
+    rels = [r for r in (relative(p, root) for p in paths) if r]
+    text, ids = lessons_text(rels, files)
+    print(text)
+    headers = key_header()
+    if headers is None:
+        print("\nProduction numbers: set CODELA_KEY to see how this code behaves in production "
+              "(see Set up your coding agents on the Codela dashboard).")
+    elif rels:
+        print("\n" + facts_text(rels, repo_name(root), headers))
+    tell_codela(ids, headers)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Exception as e:   # never get in the agent's way
+        print(f"Codela: couldn't read lessons ({e.__class__.__name__}).")
+    sys.exit(0)
