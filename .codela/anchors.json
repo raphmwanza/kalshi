@@ -25,10 +25,22 @@
   ],
   "env.template": [
    {
+    "id": "d35440fb-f82f-43e6-a654-6015d2e47a7f",
+    "severity": "high",
+    "summary": "SofaScore can block live-score fetches. Keep the Chrome UA matching curl_cffi impersonation, the optional proxy and ESPN fallback, and open no trades if both fail.",
+    "file": ".codela/lessons/sofascore-live-scores-get-blocked-keep-the-chrome--e697b3.md"
+   },
+   {
     "id": "4b6147d1-78b7-4fb9-a467-3c43f7cc61fc",
     "severity": "medium",
     "summary": "Tennis cycles read scores first and skip Kalshi when idle. Portfolio state is cached and synced every KALSHI_SYNC_SECONDS; only an open market's bid is polled.",
     "file": ".codela/lessons/tennis-cycle-must-not-call-kalshi-unless-there-is--52c647.md"
+   },
+   {
+    "id": "46c9d814-7499-4b00-bcc3-eb75c48667b8",
+    "severity": "medium",
+    "summary": "Behind Railway's edge proxy, the request Host is the internal upstream. Origin/CSRF checks must also accept X-Forwarded-Proto+Host or DASHBOARD_PUBLIC_URL.",
+    "file": ".codela/lessons/railway-proxy-host-not-browser-origin-b87f08.md"
    },
    {
     "id": "e8bc1b49-2a84-4687-b3eb-151f6a15bc35",
@@ -51,6 +63,14 @@
     "severity": "high",
     "summary": "Kalshi keys can be Ed25519 (dashboard default) or RSA. Sign timestamp+METHOD+path (no query) with Ed25519 directly, or with RSA-PSS SHA-256.",
     "file": ".codela/lessons/kalshi-request-signing-must-support-both-ed25519-a-4cb55e.md"
+   }
+  ],
+  "src/clients/espn_tennis.py": [
+   {
+    "id": "d35440fb-f82f-43e6-a654-6015d2e47a7f",
+    "severity": "high",
+    "summary": "SofaScore can block live-score fetches. Keep the Chrome UA matching curl_cffi impersonation, the optional proxy and ESPN fallback, and open no trades if both fail.",
+    "file": ".codela/lessons/sofascore-live-scores-get-blocked-keep-the-chrome--e697b3.md"
    }
   ],
   "src/clients/kalshi_client.py": [
@@ -77,6 +97,12 @@
   ],
   "src/clients/sofascore_client.py": [
    {
+    "id": "d35440fb-f82f-43e6-a654-6015d2e47a7f",
+    "severity": "high",
+    "summary": "SofaScore can block live-score fetches. Keep the Chrome UA matching curl_cffi impersonation, the optional proxy and ESPN fallback, and open no trades if both fail.",
+    "file": ".codela/lessons/sofascore-live-scores-get-blocked-keep-the-chrome--e697b3.md"
+   },
+   {
     "id": "e8bc1b49-2a84-4687-b3eb-151f6a15bc35",
     "severity": "medium",
     "summary": "The bot loop needs at least a 1s pause and doubling backoff up to 60s after failed cycles, Kalshi 429s or SofaScore 403s; never a fixed sleep.",
@@ -97,6 +123,12 @@
     "severity": "high",
     "summary": "Referrer-Policy: no-referrer makes Chrome send Origin: null on the login POST, which origin_ok rejects; use same-origin and gate null on Sec-Fetch-Site.",
     "file": ".codela/lessons/referrer-policy-no-referrer-makes-chrome-send-orig-f6723d.md"
+   },
+   {
+    "id": "46c9d814-7499-4b00-bcc3-eb75c48667b8",
+    "severity": "medium",
+    "summary": "Behind Railway's edge proxy, the request Host is the internal upstream. Origin/CSRF checks must also accept X-Forwarded-Proto+Host or DASHBOARD_PUBLIC_URL.",
+    "file": ".codela/lessons/railway-proxy-host-not-browser-origin-b87f08.md"
    }
   ],
   "src/journal/web.py": [
@@ -111,6 +143,12 @@
     "severity": "high",
     "summary": "Referrer-Policy: no-referrer makes Chrome send Origin: null on the login POST, which origin_ok rejects; use same-origin and gate null on Sec-Fetch-Site.",
     "file": ".codela/lessons/referrer-policy-no-referrer-makes-chrome-send-orig-f6723d.md"
+   },
+   {
+    "id": "46c9d814-7499-4b00-bcc3-eb75c48667b8",
+    "severity": "medium",
+    "summary": "Behind Railway's edge proxy, the request Host is the internal upstream. Origin/CSRF checks must also accept X-Forwarded-Proto+Host or DASHBOARD_PUBLIC_URL.",
+    "file": ".codela/lessons/railway-proxy-host-not-browser-origin-b87f08.md"
    }
   ],
   "src/strategies/safe_compounder.py": [
@@ -122,6 +160,12 @@
    }
   ],
   "src/strategies/tennis_set3.py": [
+   {
+    "id": "d35440fb-f82f-43e6-a654-6015d2e47a7f",
+    "severity": "high",
+    "summary": "SofaScore can block live-score fetches. Keep the Chrome UA matching curl_cffi impersonation, the optional proxy and ESPN fallback, and open no trades if both fail.",
+    "file": ".codela/lessons/sofascore-live-scores-get-blocked-keep-the-chrome--e697b3.md"
+   },
    {
     "id": "4b6147d1-78b7-4fb9-a467-3c43f7cc61fc",
     "severity": "medium",
