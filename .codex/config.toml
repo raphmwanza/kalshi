@@ -1,0 +1,3 @@
+# Codela: production facts for Codex (sign in once: codex mcp login codela)
+[mcp_servers.codela]
+url = "https://api.usecodela.com/mcp"

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Codela: show this repo's production lessons to the coding agent when it opens or edits the code they're about.
 
-Claude Code runs this before it reads or edits a file (a PreToolUse hook in .claude/settings.json). It looks the file
-up in .codela/anchors.json, which Codela keeps up to date with the lessons in .codela/lessons/:
+Claude Code runs this before it reads or edits a file (a PreToolUse hook in .claude/settings.json), and Codex before it
+edits a file or runs a shell command (.codex/hooks.json; Codex edits with apply_patch and reads with shell commands). It
+looks the file up in .codela/anchors.json, which Codela keeps up to date with the lessons in .codela/lessons/:
 
 - the agent reads the file: the lessons are added to what it sees, so it knows them before it writes anything;
 - the agent edits the file without having read it: the first edit is paused once with the lessons, then it retries;
@@ -25,7 +26,28 @@ API = "https://api.usecodela.com/api/agent-events"
 TOOLS_EDIT = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # A shell command that may change a file it names: redirection, in-place editors, copies and moves, scripts.
 WRITES = re.compile(r">|\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\b(cp|mv|dd|truncate|patch|ed|ex)\b|"
-                    r"\b(python3?|node|ruby)\b|\bgit\s+(apply|checkout|restore)\b")
+                    r"\b(python3?|node|ruby)\b|\bgit\s+(apply|checkout|restore)\b|\bapply_patch\b")
+# The files a Codex patch touches: "*** Update File: path", "*** Add File: …", "*** Delete File: …", "*** Move to: …".
+PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$", re.M)
+
+
+def repo_root(data):
+    """Claude Code says where the project is; Codex gives the working directory, which may be a folder inside it."""
+    if os.environ.get("CLAUDE_PROJECT_DIR"):
+        return os.environ["CLAUDE_PROJECT_DIR"]
+    start = d = os.path.abspath(data.get("cwd") or os.getcwd())
+    while True:
+        if os.path.exists(os.path.join(d, ".codela", "anchors.json")):
+            return d
+        up = os.path.dirname(d)
+        if up == d:
+            return start
+        d = up
+
+
+def relative(path, root, cwd):
+    rel = os.path.relpath(os.path.abspath(os.path.join(cwd, path)), root).replace(os.sep, "/")
+    return None if rel.startswith("../") else rel
 
 
 def named_files(command, files, root):
@@ -52,21 +74,32 @@ def main():
     data = json.load(sys.stdin)
     tool = data.get("tool_name") or ""
     args = data.get("tool_input") or {}
-    root = os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or os.getcwd()
-    if tool != "Bash" and tool != "Read" and tool not in TOOLS_EDIT:
+    if tool not in ("Bash", "Read", "apply_patch") and tool not in TOOLS_EDIT:
         return
+    root = repo_root(data)
+    cwd = os.path.abspath(data.get("cwd") or root)
     with open(os.path.join(root, ".codela", "anchors.json"), encoding="utf-8") as f:
         files = json.load(f).get("files") or {}
-    if tool == "Bash":
-        command = str(args.get("command") or "")
+    command = args.get("command") or ""
+    if isinstance(command, list):   # some shells hand the command over as arguments
+        command = " ".join(str(c) for c in command)
+    command = str(command)
+    if tool == "apply_patch" or (tool == "Bash" and "*** Begin Patch" in command):
+        rels = [r for r in (relative(a or b, root, cwd) for a, b in PATCH_FILE.findall(command)) if r]
+        kind = "write"
+    elif tool == "Bash":
         rels = named_files(command, files, root)
+        if cwd != root:   # paths relative to a folder inside the repo
+            sub = os.path.relpath(cwd, root).replace(os.sep, "/") + "/"
+            inner = {k[len(sub):]: v for k, v in files.items() if k.startswith(sub)}
+            rels += [sub + r for r in named_files(command, inner, cwd) if sub + r not in rels]
         kind = "write" if WRITES.search(command) else "read"
     else:
         path = args.get("file_path") or args.get("notebook_path") or ""
         if not path:
             return
-        rel = os.path.relpath(os.path.abspath(os.path.join(root, path)), root).replace(os.sep, "/")
-        rels = [rel] if not rel.startswith("../") else []
+        rel = relative(path, root, root)
+        rels = [rel] if rel else []
         kind = "read" if tool == "Read" else "write"
     session = str(data.get("session_id") or "")
     shown, lessons = [], []
