@@ -27,6 +27,10 @@ TOOLS_EDIT = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # A shell command that may change a file it names: redirection, in-place editors, copies and moves, scripts.
 WRITES = re.compile(r">|\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\b(cp|mv|dd|truncate|patch|ed|ex)\b|"
                     r"\b(python3?|node|ruby)\b|\bgit\s+(apply|checkout|restore)\b|\bapply_patch\b")
+# Message text in a command (git commit -m "…", gh pr create --body "…", a here-document's body): words there name
+# files without touching them, so they're left out before looking for files and writes.
+MESSAGE_ARG = re.compile(r"""(?:^|\s)(?:-m|--message|--body|--title|--notes|-F)(?:\s+|=)("(?:[^"\\]|\\.)*"|'[^']*')""")
+HEREDOC = re.compile(r"""<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1""")
 # The files a Codex patch touches: "*** Update File: path", "*** Add File: …", "*** Delete File: …", "*** Move to: …".
 PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$", re.M)
 
@@ -48,6 +52,25 @@ def repo_root(data):
 def relative(path, root, cwd):
     rel = os.path.relpath(os.path.abspath(os.path.join(cwd, path)), root).replace(os.sep, "/")
     return None if rel.startswith("../") else rel
+
+
+def without_messages(command):
+    """The command without the text it only passes along: here-document bodies and quoted message arguments."""
+    out, rest = [], command
+    while True:
+        m = HEREDOC.search(rest)
+        if not m:
+            out.append(rest)
+            break
+        line_end = rest.find("\n", m.end())
+        if line_end == -1:
+            out.append(rest)
+            break
+        out.append(rest[:line_end + 1])
+        body = rest[line_end + 1:]
+        close = re.search(rf"^\s*{re.escape(m.group(2))}\s*$", body, re.M)
+        rest = body[close.start():] if close else ""
+    return MESSAGE_ARG.sub(' ""', "".join(out))
 
 
 def named_files(command, files, root):
@@ -88,6 +111,7 @@ def main():
         rels = [r for r in (relative(a or b, root, cwd) for a, b in PATCH_FILE.findall(command)) if r]
         kind = "write"
     elif tool == "Bash":
+        command = without_messages(command)
         rels = named_files(command, files, root)
         if cwd != root:   # paths relative to a folder inside the repo
             sub = os.path.relpath(cwd, root).replace(os.sep, "/") + "/"
