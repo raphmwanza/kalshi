@@ -10,7 +10,10 @@ looks the file up in .codela/anchors.json, which Codela keeps up to date with th
 - a shell command names the file (agents often read with `cat` or write with `cat >>`): a command that only reads it
   gets the lessons with its output; one that may write it is paused once with them.
 
-Each lesson is shown once per session and file. Nothing here changes your code or blocks more than that one edit.
+A file can have many lessons; the hook shows the few (SHOW_AT_ONCE) whose code words (`keys` in anchors.json) appear in
+what's being changed, then the most severe, and says how many more there are. A lesson that matches a later edit is
+still shown then, even if the file was read earlier. Each lesson is shown once per session. Nothing here changes your
+code or blocks more than one edit per file.
 If CODELA_KEY is set (or in a Claude Code cloud session with Codela's network secret), it tells Codela which lessons
 were shown (lesson ids only), so the dashboard can count them. Standard library only; any problem: it does nothing.
 Managed by Codela (usecodela.com): edits here are replaced on the next update.
@@ -23,6 +26,7 @@ import sys
 import tempfile
 
 API = "https://api.usecodela.com/api/agent-events"
+SHOW_AT_ONCE = 3
 TOOLS_EDIT = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # A shell command that may change a file it names: redirection, in-place editors, copies and moves, scripts.
 WRITES = re.compile(r">|\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\b(cp|mv|dd|truncate|patch|ed|ex)\b|"
@@ -111,6 +115,8 @@ def main():
         rels = [r for r in (relative(a or b, root, cwd) for a, b in PATCH_FILE.findall(command)) if r]
         kind = "write"
     elif tool == "Bash":
+        if ".codela/lessons_for.py" in command:
+            return                     # the agent is asking for the lessons: the helper shows them, never pause that
         command = without_messages(command)
         rels = named_files(command, files, root)
         if cwd != root:   # paths relative to a folder inside the repo
@@ -126,29 +132,86 @@ def main():
         rels = [rel] if rel else []
         kind = "read" if tool == "Read" else "write"
     session = str(data.get("session_id") or "")
-    shown, lessons = [], []
-    for rel in rels:
-        mark = os.path.join(tempfile.gettempdir(), "codela-" + hashlib.sha1(f"{session}:{root}:{rel}".encode()).hexdigest())
-        if files.get(rel) and not os.path.exists(mark):   # once per session and file
-            open(mark, "w").close()
-            shown.append(rel)
-            lessons += [l for l in files[rel] if l not in lessons]
-    if not lessons:
+    rels = [r for r in rels if files.get(r)]
+    if not rels:
         return
-    lines = [f"Codela: this repo learned these lessons in production about {', '.join(shown)}. Follow them in your "
-             "change, and open a lesson's file for the evidence and ways to fix it:"]
-    for i, l in enumerate(lessons[:5], 1):
+    text = changed_text(tool, args, command)
+    state_path = os.path.join(tempfile.gettempdir(), "codela-" + hashlib.sha1(f"{session}:{root}".encode()).hexdigest())
+    try:
+        with open(state_path, encoding="utf-8") as f:
+            state = json.load(f)
+    except Exception:
+        state = {"files": [], "lessons": []}
+    seen_files, seen = set(state.get("files") or []), set(state.get("lessons") or [])
+    candidates = []
+    for rel in rels:
+        candidates += [l for l in files[rel] if l not in candidates]
+    scored = sorted(((score(l, text), i, l) for i, l in enumerate(candidates)), key=lambda x: (-x[0], x[1]))
+    relevant = [l for sc, _, l in scored if sc > 0 and l.get("id") not in seen]
+    first_look = any(rel not in seen_files for rel in rels)
+    if first_look:   # the first time this session: what matches the change, then the most severe
+        pick = (relevant + [l for _, _, l in scored if l not in relevant and l.get("id") not in seen])[:SHOW_AT_ONCE]
+    else:            # seen before: only lessons that match this change and weren't shown yet
+        pick = relevant[:SHOW_AT_ONCE]
+    if not pick:
+        return
+    seen_files.update(rels)
+    seen.update(l.get("id") for l in pick)
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump({"files": sorted(seen_files), "lessons": sorted(i for i in seen if i)}, f)
+    lines = [f"Codela: this repo learned these lessons in production about {', '.join(rels)}"
+             + (" (the ones that match this change first)" if relevant else "") + ". Follow them in your change, "
+             "and open a lesson's file for the evidence and ways to fix it:"]
+    for i, l in enumerate(pick, 1):
         lines.append(f"{i}. [{l.get('severity', '')}] {l.get('summary', '')} → {l.get('file', '')}")
-    text = "\n".join(lines)
-    if kind == "read":
-        out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}
-    else:
+    more = [l for l in candidates if l.get("id") not in seen]
+    if more:
+        how = (f"python3 .codela/lessons_for.py {' '.join(rels)}" if os.path.exists(os.path.join(root, ".codela",
+               "lessons_for.py")) else ".codela/lessons.md")
+        lines.append(f"({len(more)} more lesson{'s' if len(more) != 1 else ''} about {'these files' if len(rels) > 1 else 'this file'}"
+                     f" don't match this change; `{how}` lists them all.)")
+    text_out = "\n".join(lines)
+    if kind == "write" and first_look:
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                      "permissionDecisionReason": text + "\nCodela paused this once so you can check "
+                                      "permissionDecisionReason": text_out + "\nCodela paused this once so you can check "
                                       "your change against these lessons. Then run it again."}}
+    else:
+        out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text_out}}
     sys.stdout.write(json.dumps(out))
     sys.stdout.flush()
-    tell_codela([l.get("id") for l in lessons[:5] if l.get("id")], "read" if kind == "read" else "paused")
+    tell_codela([l.get("id") for l in pick if l.get("id")], "paused" if kind == "write" and first_look else "read")
+
+
+def changed_text(tool, args, command):
+    """What the agent is about to write (or run), to match lessons' code words against."""
+    if tool == "Edit":
+        return f"{args.get('old_string') or ''}\n{args.get('new_string') or ''}"
+    if tool == "MultiEdit":
+        return "\n".join(f"{e.get('old_string') or ''}\n{e.get('new_string') or ''}" for e in args.get("edits") or []
+                         if isinstance(e, dict))
+    if tool == "Write":
+        return str(args.get("content") or "")
+    if tool == "NotebookEdit":
+        return str(args.get("new_source") or "")
+    return re.sub(r"\S*\.codela/\S*", " ", command or "")   # Codela's own files name lessons, not code
+
+
+def score(lesson, text):
+    """How many of a lesson's code words the change contains (whole words for identifiers, as-is for routes)."""
+    if not text:
+        return 0
+    n = 0
+    for k in lesson.get("keys") or []:
+        if not isinstance(k, str) or not k:
+            continue
+        if "/" in k:   # a route or path: whole segments, with or without its leading slash
+            core = re.escape(k.strip("/"))
+            n += re.search(r"(?:(?<=/)|(?<![A-Za-z0-9_./-]))" + core + r"(?![A-Za-z0-9_/-])", text) is not None
+        elif "." in k or "-" in k:
+            n += re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(k) + r"(?![A-Za-z0-9_-])", text) is not None
+        else:
+            n += re.search(r"(?<![A-Za-z0-9_])" + re.escape(k) + r"(?![A-Za-z0-9_])", text) is not None
+    return n
 
 
 def tell_codela(ids, how):
