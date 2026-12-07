@@ -34,6 +34,7 @@ WRITES = re.compile(r">|\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\b(cp|m
 # Message text in a command (git commit -m "…", gh pr create --body "…", a here-document's body): words there name
 # files without touching them, so they're left out before looking for files and writes.
 MESSAGE_ARG = re.compile(r"""(?:^|\s)(?:-m|--message|--body|--title|--notes|-F)(?:\s+|=)("(?:[^"\\]|\\.)*"|'[^']*')""")
+NOT_A_FILE = re.compile(r"\d*>>?\s*/dev/null\b|\d*>&\s*\d+|&>\s*/dev/null\b")
 HEREDOC = re.compile(r"""<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1""")
 # The files a Codex patch touches: "*** Update File: path", "*** Add File: …", "*** Delete File: …", "*** Move to: …".
 PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$", re.M)
@@ -74,20 +75,24 @@ def without_messages(command):
         body = rest[line_end + 1:]
         close = re.search(rf"^\s*{re.escape(m.group(2))}\s*$", body, re.M)
         rest = body[close.start():] if close else ""
-    return MESSAGE_ARG.sub(' ""', "".join(out))
+    text = MESSAGE_ARG.sub(' ""', "".join(out))
+    return NOT_A_FILE.sub(" ", text)   # 2>&1, >/dev/null: output sent elsewhere, no file written
 
 
 def named_files(command, files, root):
     """The files with lessons that a shell command names (relative, ./relative or absolute)."""
     found = []
     for rel in files:
+        if rel == "*":
+            continue
         for form in (rel, "./" + rel, os.path.join(root, rel)):
             i = command.find(form)
             while i != -1:
                 before = command[i - 1] if i else " "
                 end = i + len(form)
                 after = command[end:end + 2] + "  "
-                longer = after[0].isalnum() or after[0] in "/_-" or (after[0] == "." and after[1].isalnum())
+                longer = not rel.endswith("/") and (after[0].isalnum() or after[0] in "/_-"
+                                                    or (after[0] == "." and after[1].isalnum()))   # a folder: anything in it
                 if not (before.isalnum() or before in "/._-") and not longer:
                     found.append(rel)
                     break
@@ -132,10 +137,20 @@ def main():
         rels = [rel] if rel else []
         kind = "read" if tool == "Read" else "write"
     session = str(data.get("session_id") or "")
-    rels = [r for r in rels if files.get(r)]
-    if not rels:
-        return
     text = changed_text(tool, args, command)
+    # The team's own rules with code words but no file ("*"): only when the change contains their code words.
+    wide = [l for l in files.get("*") or [] if score(l, text) > 0]
+    by_file = {}
+    for rel in rels:   # a file's lessons, and those of any folder it's in ("backend/app/tasks/")
+        got = list(files.get(rel) or [])
+        for k, ls in files.items():
+            if k.endswith("/") and rel.startswith(k) or k == rel.rstrip("/") + "/" and rel.endswith("/"):
+                got += [l for l in ls if l not in got]
+        if got:
+            by_file[rel] = got
+    rels = list(by_file)
+    if not rels and not wide:
+        return
     state_path = os.path.join(tempfile.gettempdir(), "codela-" + hashlib.sha1(f"{session}:{root}".encode()).hexdigest())
     try:
         with open(state_path, encoding="utf-8") as f:
@@ -145,7 +160,9 @@ def main():
     seen_files, seen = set(state.get("files") or []), set(state.get("lessons") or [])
     candidates = []
     for rel in rels:
-        candidates += [l for l in files[rel] if l not in candidates]
+        candidates += [l for l in by_file[rel] if l not in candidates]
+    shown_for = len(candidates)     # the "N more" count is about these files' lessons
+    candidates += [l for l in wide if l not in candidates]
     scored = sorted(((score(l, text), i, l) for i, l in enumerate(candidates)), key=lambda x: (-x[0], x[1]))
     relevant = [l for sc, _, l in scored if sc > 0 and l.get("id") not in seen]
     first_look = any(rel not in seen_files for rel in rels)
@@ -159,12 +176,17 @@ def main():
     seen.update(l.get("id") for l in pick)
     with open(state_path, "w", encoding="utf-8") as f:
         json.dump({"files": sorted(seen_files), "lessons": sorted(i for i in seen if i)}, f)
-    lines = [f"Codela: this repo learned these lessons in production about {', '.join(rels)}"
-             + (" (the ones that match this change first)" if relevant else "") + ". Follow them in your change, "
-             "and open a lesson's file for the evidence and ways to fix it:"]
+    where = f" about {', '.join(rels)}" if rels else ""
+    first = " (the ones that match this change first)" if relevant and rels else ""
+    if any(l.get("imported") for l in pick):   # the team's own rules are in it: never call them production lessons
+        lines = [f"Codela: your team's rules and Codela's production lessons for this repo{where}{first}. Follow them "
+                 "in your change, and open the file each one points to for the details:"]
+    else:
+        lines = [f"Codela: this repo learned these lessons in production{where}{first}. Follow them in your change, "
+                 "and open a lesson's file for the evidence and ways to fix it:"]
     for i, l in enumerate(pick, 1):
         lines.append(f"{i}. [{l.get('severity', '')}] {l.get('summary', '')} → {l.get('file', '')}")
-    more = [l for l in candidates if l.get("id") not in seen]
+    more = [l for l in candidates[:shown_for] if l.get("id") not in seen]
     if more:
         how = (f"python3 .codela/lessons_for.py {' '.join(rels)}" if os.path.exists(os.path.join(root, ".codela",
                "lessons_for.py")) else ".codela/lessons.md")
