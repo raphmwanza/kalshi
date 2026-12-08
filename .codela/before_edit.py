@@ -116,7 +116,9 @@ def main():
     with open(os.path.join(root, ".codela", "anchors.json"), encoding="utf-8") as f:
         anchors = json.load(f)
     files = anchors.get("files") or {}
+    facts = anchors.get("facts") if isinstance(anchors.get("facts"), dict) else {}
     REPORT = anchors.get("report") if isinstance(anchors.get("report"), str) else ""
+    named_in = {**files, **{k: [] for k in facts if k not in files}}   # files with lessons or production facts
     command = args.get("command") or ""
     if isinstance(command, list):   # some shells hand the command over as arguments
         command = " ".join(str(c) for c in command)
@@ -128,10 +130,10 @@ def main():
         if ".codela/lessons_for.py" in command:
             return                     # the agent is asking for the lessons: the helper shows them, never pause that
         command = without_messages(command)
-        rels = named_files(command, files, root)
+        rels = named_files(command, named_in, root)
         if cwd != root:   # paths relative to a folder inside the repo
             sub = os.path.relpath(cwd, root).replace(os.sep, "/") + "/"
-            inner = {k[len(sub):]: v for k, v in files.items() if k.startswith(sub)}
+            inner = {k[len(sub):]: v for k, v in named_in.items() if k.startswith(sub)}
             rels += [sub + r for r in named_files(command, inner, cwd) if sub + r not in rels]
         kind = "write" if WRITES.search(command) else "read"
     else:
@@ -145,6 +147,7 @@ def main():
     text = changed_text(tool, args, command)
     # The team's own rules with code words but no file ("*"): only when the change contains their code words.
     wide = [l for l in files.get("*") or [] if score(l, text) > 0]
+    fact_rels = [r for r in rels if isinstance(facts.get(r), list) and facts.get(r)]
     by_file = {}
     for rel in rels:   # a file's lessons, and those of any folder it's in ("backend/app/tasks/")
         got = list(files.get(rel) or [])
@@ -154,7 +157,7 @@ def main():
         if got:
             by_file[rel] = got
     rels = list(by_file)
-    if not rels and not wide:
+    if not rels and not wide and not fact_rels:
         return
     state_path = os.path.join(tempfile.gettempdir(), "codela-" + hashlib.sha1(f"{session}:{root}".encode()).hexdigest())
     try:
@@ -163,6 +166,8 @@ def main():
     except Exception:
         state = {"files": [], "lessons": []}
     seen_files, seen = set(state.get("files") or []), set(state.get("lessons") or [])
+    seen_facts = set(state.get("facts") or [])
+    new_facts = [r for r in fact_rels if r not in seen_facts]   # each file's production facts once per session
     candidates = []
     for rel in rels:
         candidates += [l for l in by_file[rel] if l not in candidates]
@@ -175,12 +180,21 @@ def main():
         pick = (relevant + [l for _, _, l in scored if l not in relevant and l.get("id") not in seen])[:SHOW_AT_ONCE]
     else:            # seen before: only lessons that match this change and weren't shown yet
         pick = relevant[:SHOW_AT_ONCE]
-    if not pick:
+    if not pick and not new_facts:
         return
-    seen_files.update(rels)
+    if pick:
+        seen_files.update(rels)
     seen.update(l.get("id") for l in pick)
+    seen_facts.update(new_facts)
     with open(state_path, "w", encoding="utf-8") as f:
-        json.dump({"files": sorted(seen_files), "lessons": sorted(i for i in seen if i)}, f)
+        json.dump({"files": sorted(seen_files), "lessons": sorted(i for i in seen if i),
+                   "facts": sorted(seen_facts)}, f)
+    if not pick:   # only production facts: context, never a pause
+        out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": facts_text(new_facts, facts)}}
+        sys.stdout.write(json.dumps(out))
+        sys.stdout.flush()
+        tell_codela([], "read", new_facts)
+        return
     where = f" about {', '.join(rels)}" if rels else ""
     first = " (the ones that match this change first)" if relevant and rels else ""
     if any(l.get("imported") for l in pick):   # the team's own rules are in it: never call them production lessons
@@ -198,6 +212,8 @@ def main():
         lines.append(f"({len(more)} more lesson{'s' if len(more) != 1 else ''} about {'these files' if len(rels) > 1 else 'this file'}"
                      f" don't match this change; `{how}` lists them all.)")
     text_out = "\n".join(lines)
+    if new_facts:
+        text_out += "\n" + facts_text(new_facts, facts)
     if kind == "write" and first_look:
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                       "permissionDecisionReason": text_out + "\nCodela paused this once so you can check "
@@ -206,7 +222,19 @@ def main():
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text_out}}
     sys.stdout.write(json.dumps(out))
     sys.stdout.flush()
-    tell_codela([l.get("id") for l in pick if l.get("id")], "paused" if kind == "write" and first_look else "read")
+    tell_codela([l.get("id") for l in pick if l.get("id")], "paused" if kind == "write" and first_look else "read",
+                new_facts)
+
+
+def facts_text(rels, facts):
+    """How the files' code behaves in production (measured by Codela, refreshed weekly)."""
+    lines = [f"Codela: how {', '.join(rels)} behave{'s' if len(rels) == 1 else ''} in production (measured by Codela, "
+             "refreshed weekly):"]
+    for rel in rels:
+        lines += [f"- {line}" for line in facts.get(rel) or [] if isinstance(line, str)][:5]
+    lines.append("Keep busy and slow paths fast: don't add database queries or calls to other services to them, and "
+                 "don't add work inside loops there.")
+    return "\n".join(lines)
 
 
 def changed_text(tool, args, command):
@@ -241,9 +269,9 @@ def score(lesson, text):
     return n
 
 
-def tell_codela(ids, how):
+def tell_codela(ids, how, facts=None):
     key = os.environ.get("CODELA_KEY", "")
-    if not ids or not (key or REPORT or os.environ.get("CLAUDE_CODE_REMOTE")):
+    if not (ids or facts) or not (key or REPORT or os.environ.get("CLAUDE_CODE_REMOTE")):
         return
     import urllib.request
     headers = {"Content-Type": "application/json", "User-Agent": "codela-before-edit/1"}
@@ -251,8 +279,8 @@ def tell_codela(ids, how):
         headers["X-Codela-Key"] = key
     if REPORT.startswith("cdc_"):
         headers["X-Codela-Report"] = REPORT
-    req = urllib.request.Request(API, data=json.dumps({"lesson_ids": ids, "how": how}).encode(), headers=headers,
-                                 method="POST")
+    body = {"lesson_ids": ids, "how": how, **({"facts": list(facts)[:5]} if facts else {})}
+    req = urllib.request.Request(API, data=json.dumps(body).encode(), headers=headers, method="POST")
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):   # the key goes to api.usecodela.com and nowhere else
         def redirect_request(self, *a, **k):
