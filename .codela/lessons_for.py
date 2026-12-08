@@ -136,17 +136,26 @@ def main(argv):
     root = repo_root()
     try:
         with open(os.path.join(root, ".codela", "anchors.json"), encoding="utf-8") as f:
-            files = json.load(f).get("files") or {}
+            anchors = json.load(f)
     except Exception:
-        files = {}
+        anchors = {}
+    files = anchors.get("files") or {}
+    weekly = anchors.get("facts") if isinstance(anchors.get("facts"), dict) else {}
     rels = [r for r in (relative(p, root) for p in paths) if r]
     text, ids = lessons_text(rels, files)
     print(text)
+    known = [r for r in rels if weekly.get(r)]
+    if known:   # each file's production facts, written into the repo by Codela weekly: no key needed
+        print("\nHow this code behaves in production (measured by Codela, refreshed weekly):")
+        for r in known:
+            for line in weekly[r][:5]:
+                print(f"- {r}: {line}" if len(known) > 1 else f"- {line}")
     headers = key_header()
     if headers is None:
-        print("\nProduction numbers: set CODELA_KEY to see how this code behaves in production "
-              "(see Set up your coding agents on the Codela dashboard).")
-    elif rels:
+        if not known:
+            print("\nProduction numbers: set CODELA_KEY to see how this code behaves in production "
+                  "(see Set up your coding agents on the Codela dashboard).")
+    elif rels and len(known) < len(rels):
         print("\n" + facts_text(rels, repo_name(root), headers))
     tell_codela(ids, headers)
 
