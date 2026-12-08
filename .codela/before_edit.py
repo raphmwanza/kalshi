@@ -14,8 +14,9 @@ A file can have many lessons; the hook shows the few (SHOW_AT_ONCE) whose code w
 what's being changed, then the most severe, and says how many more there are. A lesson that matches a later edit is
 still shown then, even if the file was read earlier. Each lesson is shown once per session. Nothing here changes your
 code or blocks more than one edit per file.
-If CODELA_KEY is set (or in a Claude Code cloud session with Codela's network secret), it tells Codela which lessons
-were shown (lesson ids only), so the dashboard can count them. Standard library only; any problem: it does nothing.
+It tells Codela which lessons were shown (lesson ids only), so the dashboard can count them, with the repo's write-only
+report token from anchors.json (it can only count; CODELA_KEY works too). Standard library only; any problem: it does
+nothing.
 Managed by Codela (usecodela.com): edits here are replaced on the next update.
 """
 import hashlib
@@ -26,6 +27,7 @@ import sys
 import tempfile
 
 API = "https://api.usecodela.com/api/agent-events"
+REPORT = ""          # the repo's write-only report token, read from anchors.json
 SHOW_AT_ONCE = 3
 TOOLS_EDIT = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # A shell command that may change a file it names: redirection, in-place editors, copies and moves, scripts.
@@ -110,8 +112,11 @@ def main():
         return
     root = repo_root(data)
     cwd = os.path.abspath(data.get("cwd") or root)
+    global REPORT
     with open(os.path.join(root, ".codela", "anchors.json"), encoding="utf-8") as f:
-        files = json.load(f).get("files") or {}
+        anchors = json.load(f)
+    files = anchors.get("files") or {}
+    REPORT = anchors.get("report") if isinstance(anchors.get("report"), str) else ""
     command = args.get("command") or ""
     if isinstance(command, list):   # some shells hand the command over as arguments
         command = " ".join(str(c) for c in command)
@@ -238,12 +243,14 @@ def score(lesson, text):
 
 def tell_codela(ids, how):
     key = os.environ.get("CODELA_KEY", "")
-    if not ids or not (key or os.environ.get("CLAUDE_CODE_REMOTE")):
+    if not ids or not (key or REPORT or os.environ.get("CLAUDE_CODE_REMOTE")):
         return
     import urllib.request
     headers = {"Content-Type": "application/json", "User-Agent": "codela-before-edit/1"}
     if key:
         headers["X-Codela-Key"] = key
+    if REPORT.startswith("cdc_"):
+        headers["X-Codela-Report"] = REPORT
     req = urllib.request.Request(API, data=json.dumps({"lesson_ids": ids, "how": how}).encode(), headers=headers,
                                  method="POST")
 
