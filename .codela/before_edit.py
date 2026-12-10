@@ -10,6 +10,10 @@ looks the file up in .codela/anchors.json, which Codela keeps up to date with th
 - a shell command names the file (agents often read with `cat` or write with `cat >>`): a command that only reads it
   gets the lessons with its output; one that may write it is paused once with them.
 
+A file is looked up in the copy of the repo it's in (the nearest .codela/anchors.json above it), so an agent working in
+a second copy (a worktree, a parallel checkout) gets that copy's lessons; a shell command's leading `cd <dir> &&` says
+where its paths are. A script fed to python, node, bash… through a here-document is code: the files it names count.
+
 A file can have many lessons; the hook shows the few (SHOW_AT_ONCE) whose code words (`keys` in anchors.json) appear in
 what's being changed, then the most severe, and says how many more there are. A lesson that matches a later edit is
 still shown then, even if the file was read earlier. Each lesson is shown once per session. Nothing here changes your
@@ -38,6 +42,10 @@ WRITES = re.compile(r">|\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\b(cp|m
 MESSAGE_ARG = re.compile(r"""(?:^|\s)(?:-m|--message|--body|--title|--notes|-F)(?:\s+|=)("(?:[^"\\]|\\.)*"|'[^']*')""")
 NOT_A_FILE = re.compile(r"\d*>>?\s*/dev/null\b|\d*>&\s*\d+|&>\s*/dev/null\b")
 HEREDOC = re.compile(r"""<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1""")
+# A here-document fed to one of these is a script (code that may write files), not message text.
+INTERPRETER = re.compile(r"(?:^|[\s/])(?:python[0-9.]*|node|deno|bun|ruby|perl|bash|sh|zsh)(?:\s|$)")
+SEPARATOR = re.compile(r"&&|\|\||;|\||\(|\n")   # between commands: the here-document belongs to the last one
+LEADING_CD = re.compile(r"""^\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)""")
 # The files a Codex patch touches: "*** Update File: path", "*** Add File: …", "*** Delete File: …", "*** Move to: …".
 PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$", re.M)
 
@@ -54,6 +62,29 @@ def repo_root(data):
         if up == d:
             return start
         d = up
+
+
+def checkout_of(path):
+    """The copy of the repo `path` is in: the nearest folder above it holding .codela/anchors.json, or None. Agents
+    often work in a second copy (a worktree, a parallel checkout) outside the project folder Claude Code was started
+    in; its files used to be ignored, as if they weren't in the repo (Codela's own session, Dec 2026)."""
+    d = os.path.abspath(path)
+    while True:
+        if os.path.exists(os.path.join(d, ".codela", "anchors.json")):
+            return d
+        up = os.path.dirname(d)
+        if up == d:
+            return None
+        d = up
+
+
+def leading_cd(command, cwd):
+    """Where a command's relative paths point when it starts with `cd <dir> &&` (agents do this all the time)."""
+    m = LEADING_CD.match(command or "")
+    if not m:
+        return cwd
+    target = os.path.expanduser(m.group(1).strip("'\""))
+    return os.path.abspath(os.path.join(cwd, target))
 
 
 def relative(path, root, cwd):
@@ -76,6 +107,14 @@ def without_messages(command):
         out.append(rest[:line_end + 1])
         body = rest[line_end + 1:]
         close = re.search(rf"^\s*{re.escape(m.group(2))}\s*$", body, re.M)
+        head = rest[:m.start()]
+        if INTERPRETER.search(SEPARATOR.split(head)[-1]):
+            # `python3 - <<EOF`: the body is a script that may open and write files. Keep it (Codela's own session,
+            # Dec 2026: every edit made this way slipped past the reminders).
+            end = close.end() if close else len(body)
+            out.append(body[:end])
+            rest = body[end:]
+            continue
         rest = body[close.start():] if close else ""
     text = MESSAGE_ARG.sub(' ""', "".join(out))
     return NOT_A_FILE.sub(" ", text)   # 2>&1, >/dev/null: output sent elsewhere, no file written
@@ -110,8 +149,21 @@ def main():
     args = data.get("tool_input") or {}
     if tool not in ("Bash", "Read", "apply_patch") and tool not in TOOLS_EDIT:
         return
-    root = repo_root(data)
-    cwd = os.path.abspath(data.get("cwd") or root)
+    project = repo_root(data)
+    cwd = os.path.abspath(data.get("cwd") or project)
+    command = args.get("command") or ""
+    if isinstance(command, list):   # some shells hand the command over as arguments
+        command = " ".join(str(c) for c in command)
+    command = str(command)
+    if tool in ("Bash", "apply_patch"):
+        moved = leading_cd(command, cwd)
+        root = checkout_of(moved)
+        if root is None and moved != cwd:
+            return          # it works in a folder that isn't a copy of this repo: its paths aren't the repo's files
+        cwd, root = moved, root or project
+    else:
+        path = args.get("file_path") or args.get("notebook_path") or ""
+        root = (checkout_of(os.path.dirname(os.path.join(cwd, path))) if path else None) or project
     global REPORT
     with open(os.path.join(root, ".codela", "anchors.json"), encoding="utf-8") as f:
         anchors = json.load(f)
@@ -119,10 +171,6 @@ def main():
     facts = anchors.get("facts") if isinstance(anchors.get("facts"), dict) else {}
     REPORT = anchors.get("report") if isinstance(anchors.get("report"), str) else ""
     named_in = {**files, **{k: [] for k in facts if k not in files}}   # files with lessons or production facts
-    command = args.get("command") or ""
-    if isinstance(command, list):   # some shells hand the command over as arguments
-        command = " ".join(str(c) for c in command)
-    command = str(command)
     if tool == "apply_patch" or (tool == "Bash" and "*** Begin Patch" in command):
         rels = [r for r in (relative(a or b, root, cwd) for a, b in PATCH_FILE.findall(command)) if r]
         kind = "write"
@@ -140,7 +188,7 @@ def main():
         path = args.get("file_path") or args.get("notebook_path") or ""
         if not path:
             return
-        rel = relative(path, root, root)
+        rel = relative(path, root, cwd)
         rels = [rel] if rel else []
         kind = "read" if tool == "Read" else "write"
     session = str(data.get("session_id") or "")
@@ -227,9 +275,9 @@ def main():
 
 
 def facts_text(rels, facts):
-    """How the files' code behaves in production (measured by Codela, refreshed weekly)."""
-    lines = [f"Codela: how {', '.join(rels)} behave{'s' if len(rels) == 1 else ''} in production (measured by Codela, "
-             "refreshed weekly):"]
+    """How the files' code behaves in production (measured by Codela over the last week, read daily)."""
+    lines = [f"Codela: how {', '.join(rels)} behave{'s' if len(rels) == 1 else ''} in production (measured by Codela "
+             "over the last week):"]
     for rel in rels:
         lines += [f"- {line}" for line in facts.get(rel) or [] if isinstance(line, str)][:5]
     lines.append("Keep busy and slow paths fast: don't add database queries or calls to other services to them, and "
