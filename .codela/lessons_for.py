@@ -145,8 +145,8 @@ def main(argv):
     text, ids = lessons_text(rels, files)
     print(text)
     known = [r for r in rels if weekly.get(r)]
-    if known:   # each file's production facts, written into the repo by Codela weekly: no key needed
-        print("\nHow this code behaves in production (measured by Codela, refreshed weekly):")
+    if known:   # each file's production facts, written into the repo by Codela (read daily): no key needed
+        print("\nHow this code behaves in production (measured by Codela over the last week):")
         for r in known:
             for line in weekly[r][:5]:
                 print(f"- {r}: {line}" if len(known) > 1 else f"- {line}")
