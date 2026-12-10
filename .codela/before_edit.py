@@ -14,6 +14,11 @@ A file is looked up in the copy of the repo it's in (the nearest .codela/anchors
 a second copy (a worktree, a parallel checkout) gets that copy's lessons; a shell command's leading `cd <dir> &&` says
 where its paths are. A script fed to python, node, bash… through a here-document is code: the files it names count.
 
+When a person sends a request (UserPromptSubmit, Claude Code and Codex), it briefs the agent before any file is
+opened: the few lessons whose plain names (`topics`) or code words the request mentions, or that are about a file it
+names; how the pages it mentions behave in production; and, once per session, how the repo's latest changes did.
+Nothing is said when nothing matches.
+
 A file can have many lessons; the hook shows the few (SHOW_AT_ONCE) whose code words (`keys` in anchors.json) appear in
 what's being changed, then the most severe, and says how many more there are. A lesson that matches a later edit is
 still shown then, even if the file was read earlier. Each lesson is shown once per session. Nothing here changes your
@@ -33,6 +38,20 @@ import tempfile
 API = "https://api.usecodela.com/api/agent-events"
 REPORT = ""          # the repo's write-only report token, read from anchors.json
 SHOW_AT_ONCE = 3
+BRIEF_AT_ONCE = 3       # lessons in the task-start briefing
+BRIEF_FACTS = 3         # production fact lines in it
+# Words that say nothing about which part of the product a request is about.
+STOP = set("""a an the and or but if then else when while of to in on at by for with from into onto over under as is are
+was were be been being it its this that these those there here we you they i he she them our your their my me us do does
+did done doing not no yes can could should would will just only also very more most less least than so such any all
+each every some many much few other same own new old why what which who how where make made get got set put use used
+using via per one two three first last next before after again once dont isnt cant wont im ive lets let okay ok please
+thanks fix fixed fixing add added change changed code file files app py ts js tsx src lib true false none null self def
+return class import way thing things think explain simply talk see look need want like sure right now still today""".split())
+# One of these alone names no part of the product: a one-word topic made of it never matches on its own.
+GENERIC = set("""database error errors performance perf api code app server data test tests request requests page pages
+bug bugs feature features job jobs email emails service services user users slow fast speed latency issue issues problem
+problems web site frontend backend ui""".split())
 TOOLS_EDIT = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # A shell command that may change a file it names: redirection, in-place editors, copies and moves, scripts.
 WRITES = re.compile(r">|\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\b(cp|mv|dd|truncate|patch|ed|ex)\b|"
@@ -143,8 +162,153 @@ def named_files(command, files, root):
     return found
 
 
+def stem(w):
+    for suf in ("ing", "ed", "es", "s"):
+        if len(w) > len(suf) + 3 and w.endswith(suf):
+            return w[: -len(suf)]
+    return w
+
+
+def words_of(text):
+    """The meaningful words of a request, a topic or a page path: lowercase, split at punctuation and camelCase,
+    roughly singular ("checks" = "check"), without common words."""
+    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(text or ""))
+    return {stem(w) for w in re.split(r"[^A-Za-z0-9]+", text.lower()) if len(w) >= 3 and not w.isdigit()
+            and w not in STOP}
+
+
+GENERIC_STEMS = {stem(w) for w in GENERIC}
+
+
+def page_words(page):
+    """What a person calls a page: its path's last real segment ("GET /api/dashboard" → dashboard, "POST
+    /hooks/github-app" → github), never ids, parameters or generic words. The whole path matched too loosely: "admin"
+    in a request pulled in /api/admin/drill."""
+    path = str(page or "").split()[-1] if page else ""
+    parts = [p for p in path.split("/") if p and p[0] not in "<{:*" and not p.isdigit()]
+    return {w for w in words_of(parts[-1]) if len(w) >= 5} - GENERIC_STEMS if parts else set()
+
+
+def topic_score(topics, asked):
+    """How strongly a request names what a lesson is about: the words of each topic it contains in full (a one-word
+    topic only when that word is specific)."""
+    n = 0
+    for t in topics or []:
+        tw = words_of(t)
+        if tw and tw <= asked and not (len(tw) == 1 and next(iter(tw)) in GENERIC_STEMS):
+            n += len(tw)
+    return n
+
+
+def brief(data, root, anchors):
+    """The task-start briefing (UserPromptSubmit): what this repo learned in production about what's being asked."""
+    prompt = str(data.get("prompt") or "")
+    files = anchors.get("files") or {}
+    facts = anchors.get("facts") if isinstance(anchors.get("facts"), dict) else {}
+    session = str(data.get("session_id") or "")
+    state_path = os.path.join(tempfile.gettempdir(),
+                              "codela-brief-" + hashlib.sha1(f"{session}:{root}".encode()).hexdigest())
+    try:
+        with open(state_path, encoding="utf-8") as f:
+            state = json.load(f)
+    except Exception:
+        state = {}
+    seen, seen_facts = set(state.get("lessons") or []), set(state.get("facts") or [])
+    asked = words_of(prompt)
+    named = named_files(prompt, files, root)
+    lessons = {}
+    for rel, ls in files.items():
+        for l in ls:
+            if isinstance(l, dict) and l.get("id") and l["id"] not in lessons:
+                lessons[l["id"]] = (l, set())
+            if isinstance(l, dict) and l.get("id"):
+                lessons[l["id"]][1].add(rel)
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    scored = []
+    for lid, (l, where) in lessons.items():
+        if lid in seen:
+            continue
+        sc = 2 * topic_score(l.get("topics"), asked) + 2 * score(l, prompt) + 3 * bool(where & set(named))
+        if sc > 0:
+            scored.append((-sc, order.get(l.get("severity"), 4), lid, l))
+    pick = [l for *_, l in sorted(scored)[:BRIEF_AT_ONCE]]
+    lines_facts, fact_files = [], []
+    for rel, lines in sorted(facts.items()):
+        for line in lines if isinstance(lines, list) else []:
+            m = re.search(r"`([^`]+)`", line if isinstance(line, str) else "")
+            key = f"{rel}:{m.group(1) if m else ''}"
+            hit = rel in named or bool(page_words(m.group(1) if m else "") & asked)
+            if hit and key not in seen_facts and len(lines_facts) < BRIEF_FACTS:
+                lines_facts.append(f"- {line} ({rel})")
+                seen_facts.add(key)
+                fact_files.append(rel)
+    recent = anchors.get("recent") if isinstance(anchors.get("recent"), dict) and not state.get("recent") else None
+    recent_line = recent_text(recent) if recent else ""
+    if not pick and not lines_facts and not recent_line:
+        return
+    out = ["Codela, this repo's production memory, before you start:"]
+    if pick:
+        out.append("Lessons this repo learned in production about what's being asked (follow them; open a lesson's file "
+                   "for the evidence and ways to fix it):")
+        out += [f"{i}. [{l.get('severity', '')}] {l.get('summary', '')} → {l.get('file', '')}"
+                for i, l in enumerate(pick, 1)]
+    if lines_facts:
+        out.append("How that code behaves in production (measured by Codela):")
+        out += lines_facts
+    if recent_line:
+        out.append(recent_line)
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump({"lessons": sorted(seen | {l.get("id") for l in pick if l.get("id")}),
+                   "facts": sorted(seen_facts), "recent": bool(state.get("recent") or recent_line)}, f)
+    sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                        "additionalContext": "\n".join(out)}}))
+    sys.stdout.flush()
+    tell_codela([l.get("id") for l in pick if l.get("id")], "brief", sorted(set(fact_files)))
+
+
+RECENT_WORDS = {"fine": "fine", "together_fine": "fine (checked together with changes that went live minutes apart)",
+                "not_judged": "not judged (another change went live too close to it)",
+                "not_caused": "production got worse around then, but not because of it",
+                "together_worse": "got worse, checked together with changes that went live minutes apart",
+                "worse": "got worse"}
+FIX_WORDS = {"open": "fix not merged yet", "fixing": "fix merged, waiting for the next deploy to check it",
+             "better": "fix shipped, partly recovered", "still_worse": "fix shipped, still worse",
+             "recovered": "fixed, production recovered", "needs_data": "fix shipped, not enough traffic to check yet"}
+
+
+def recent_text(recent):
+    """How the latest changes did, in a line or a few: counts, then each one that got worse."""
+    items = [i for i in recent.get("items") or [] if isinstance(i, dict) and i.get("verdict") in RECENT_WORDS]
+    if not items:
+        return ""
+    fine = sum(i["verdict"] in ("fine", "together_fine") for i in items)
+    worse = [i for i in items if i["verdict"] in ("worse", "together_worse")]
+    counts = [f"{fine} fine"] + [f"{n} {w}" for n, w in (
+        (len(worse), "got worse"), (sum(i["verdict"] == "not_caused" for i in items), "looked worse, not because of the change"),
+        (sum(i["verdict"] == "not_judged" for i in items), "not judged")) if n]
+    lines = [f"How the latest {len(items)} changes did in production (Codela checks each deploy; newest went live "
+             f"{str(recent.get('newest') or '').replace('T', ' ')} UTC): {', '.join(counts)}."]
+    for i in worse[:3]:
+        fix = i.get("fix") if isinstance(i.get("fix"), dict) else {}
+        bits = [f"`{str(i.get('sha', ''))[:7]}` {RECENT_WORDS[i['verdict']]}"]
+        if i.get("lesson"):
+            bits.append(f"lesson {i['lesson']}")
+        if fix.get("status") in FIX_WORDS:
+            bits.append(FIX_WORDS[fix["status"]] + (f" (#{int(fix['pr'])})" if isinstance(fix.get("pr"), int) else ""))
+        lines.append("- " + "; ".join(bits) + ".")
+    return "\n".join(lines)
+
+
 def main():
+    global REPORT
     data = json.load(sys.stdin)
+    if (data.get("hook_event_name") or "") == "UserPromptSubmit":
+        root = repo_root(data)
+        with open(os.path.join(root, ".codela", "anchors.json"), encoding="utf-8") as f:
+            anchors = json.load(f)
+        REPORT = anchors.get("report") if isinstance(anchors.get("report"), str) else ""
+        brief(data, root, anchors)
+        return
     tool = data.get("tool_name") or ""
     args = data.get("tool_input") or {}
     if tool not in ("Bash", "Read", "apply_patch") and tool not in TOOLS_EDIT:
@@ -164,7 +328,6 @@ def main():
     else:
         path = args.get("file_path") or args.get("notebook_path") or ""
         root = (checkout_of(os.path.dirname(os.path.join(cwd, path))) if path else None) or project
-    global REPORT
     with open(os.path.join(root, ".codela", "anchors.json"), encoding="utf-8") as f:
         anchors = json.load(f)
     files = anchors.get("files") or {}
