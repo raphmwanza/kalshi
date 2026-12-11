@@ -23,6 +23,9 @@ A file can have many lessons; the hook shows the few (SHOW_AT_ONCE) whose code w
 what's being changed, then the most severe, and says how many more there are. A lesson that matches a later edit is
 still shown then, even if the file was read earlier. Each lesson is shown once per session. Nothing here changes your
 code or blocks more than one edit per file.
+A new file (or one no lesson is about) has no lessons of its own, yet new code often repeats a mistake made elsewhere:
+when the agent writes code there, the lessons about other files whose code words it uses (SHOW_RELATED at most) are
+added as context, never a pause.
 It tells Codela which lessons were shown (lesson ids only), so the dashboard can count them, with the repo's write-only
 report token from anchors.json (it can only count; CODELA_KEY works too). Standard library only; any problem: it does
 nothing.
@@ -37,7 +40,9 @@ import tempfile
 
 API = "https://api.usecodela.com/api/agent-events"
 REPORT = ""          # the repo's write-only report token, read from anchors.json
+FACTS_AS_OF = ""     # the day the production facts' week ends ("Dec 9"), read from anchors.json
 SHOW_AT_ONCE = 3
+SHOW_RELATED = 2     # lessons about other files shown for new code that uses their code words
 BRIEF_AT_ONCE = 3       # lessons in the task-start briefing
 BRIEF_FACTS = 3         # production fact lines in it
 # Words that say nothing about which part of the product a request is about.
@@ -53,6 +58,10 @@ GENERIC = set("""database error errors performance perf api code app server data
 bug bugs feature features job jobs email emails service services user users slow fast speed latency issue issues problem
 problems web site frontend backend ui""".split())
 TOOLS_EDIT = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+# Not production code: tests, docs, and the agents' and Codela's own files. New code there gets no lessons from elsewhere
+# (it would also use up the once-per-session showing before the real code is written).
+NOT_CODE = re.compile(r"(?:^|/)(?:\.codela|\.claude|\.codex|\.agents|\.cursor|\.github|docs?|tests?|__tests__|spec)/"
+                      r"|(?:^|/)test_[^/]*$|_test\.[a-z]+$|\.(?:test|spec)\.[a-z]+$|\.(?:md|mdx|rst)$", re.I)
 # A shell command that may change a file it names: redirection, in-place editors, copies and moves, scripts.
 WRITES = re.compile(r">|\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\b(cp|mv|dd|truncate|patch|ed|ex)\b|"
                     r"\b(python3?|node|ruby)\b|\bgit\s+(apply|checkout|restore)\b|\bapply_patch\b")
@@ -253,7 +262,7 @@ def brief(data, root, anchors):
         out += [f"{i}. [{l.get('severity', '')}] {l.get('summary', '')} → {l.get('file', '')}"
                 for i, l in enumerate(pick, 1)]
     if lines_facts:
-        out.append("How that code behaves in production (measured by Codela):")
+        out.append(f"How that code behaves in production (measured by Codela {facts_when()}):")
         out += lines_facts
     if recent_line:
         out.append(recent_line)
@@ -300,13 +309,14 @@ def recent_text(recent):
 
 
 def main():
-    global REPORT
+    global REPORT, FACTS_AS_OF
     data = json.load(sys.stdin)
     if (data.get("hook_event_name") or "") == "UserPromptSubmit":
         root = repo_root(data)
         with open(os.path.join(root, ".codela", "anchors.json"), encoding="utf-8") as f:
             anchors = json.load(f)
         REPORT = anchors.get("report") if isinstance(anchors.get("report"), str) else ""
+        FACTS_AS_OF = anchors.get("facts_as_of") if isinstance(anchors.get("facts_as_of"), str) else ""
         brief(data, root, anchors)
         return
     tool = data.get("tool_name") or ""
@@ -333,8 +343,10 @@ def main():
     files = anchors.get("files") or {}
     facts = anchors.get("facts") if isinstance(anchors.get("facts"), dict) else {}
     REPORT = anchors.get("report") if isinstance(anchors.get("report"), str) else ""
+    FACTS_AS_OF = anchors.get("facts_as_of") if isinstance(anchors.get("facts_as_of"), str) else ""
     named_in = {**files, **{k: [] for k in facts if k not in files}}   # files with lessons or production facts
-    if tool == "apply_patch" or (tool == "Bash" and "*** Begin Patch" in command):
+    patch = tool == "apply_patch" or (tool == "Bash" and "*** Begin Patch" in command)
+    if patch:
         rels = [r for r in (relative(a or b, root, cwd) for a, b in PATCH_FILE.findall(command)) if r]
         kind = "write"
     elif tool == "Bash":
@@ -356,6 +368,7 @@ def main():
         kind = "read" if tool == "Read" else "write"
     session = str(data.get("session_id") or "")
     text = changed_text(tool, args, command)
+    written = rels if kind == "write" and (tool in TOOLS_EDIT or patch) else []   # the files the edit or patch writes
     # The team's own rules with code words but no file ("*"): only when the change contains their code words.
     wide = [l for l in files.get("*") or [] if score(l, text) > 0]
     fact_rels = [r for r in rels if isinstance(facts.get(r), list) and facts.get(r)]
@@ -368,7 +381,11 @@ def main():
         if got:
             by_file[rel] = got
     rels = list(by_file)
-    if not rels and not wide and not fact_rels:
+    # New code, or a file no lesson is about: the lessons about other files whose code words it uses. Before this, a new
+    # file got nothing, and new code repeated known mistakes (memory-engine evaluation, Dec 2026: writing
+    # app/deploy_bursts.py and app/github_redeliver.py showed no lesson).
+    related = elsewhere(files, text, written) if written and not rels else []
+    if not rels and not wide and not fact_rels and not related:
         return
     state_path = os.path.join(tempfile.gettempdir(), "codela-" + hashlib.sha1(f"{session}:{root}".encode()).hexdigest())
     try:
@@ -391,15 +408,26 @@ def main():
         pick = (relevant + [l for _, _, l in scored if l not in relevant and l.get("id") not in seen])[:SHOW_AT_ONCE]
     else:            # seen before: only lessons that match this change and weren't shown yet
         pick = relevant[:SHOW_AT_ONCE]
-    if not pick and not new_facts:
+    shown_ids = {l.get("id") for l in pick}
+    related = [l for l in related if l.get("id") not in seen and l.get("id") not in shown_ids][:SHOW_RELATED]
+    if not pick and not related and not new_facts:
         return
     if pick:
         seen_files.update(rels)
-    seen.update(l.get("id") for l in pick)
+    seen.update(l.get("id") for l in pick + related)
     seen_facts.update(new_facts)
     with open(state_path, "w", encoding="utf-8") as f:
         json.dump({"files": sorted(seen_files), "lessons": sorted(i for i in seen if i),
                    "facts": sorted(seen_facts)}, f)
+    if related and not pick:   # new code using what lessons about other files are about: context, never a pause
+        text_out = related_text(related, written)
+        if new_facts:
+            text_out += "\n" + facts_text(new_facts, facts)
+        sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                            "additionalContext": text_out}}))
+        sys.stdout.flush()
+        tell_codela([l.get("id") for l in related if l.get("id")], "read", new_facts)
+        return
     if not pick:   # only production facts: context, never a pause
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": facts_text(new_facts, facts)}}
         sys.stdout.write(json.dumps(out))
@@ -423,6 +451,8 @@ def main():
         lines.append(f"({len(more)} more lesson{'s' if len(more) != 1 else ''} about {'these files' if len(rels) > 1 else 'this file'}"
                      f" don't match this change; `{how}` lists them all.)")
     text_out = "\n".join(lines)
+    if related:   # the team's "*" rules matched too (pick): add the lessons about other files after them
+        text_out += "\n" + related_text(related, written)
     if new_facts:
         text_out += "\n" + facts_text(new_facts, facts)
     if kind == "write" and first_look:
@@ -433,19 +463,63 @@ def main():
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text_out}}
     sys.stdout.write(json.dumps(out))
     sys.stdout.flush()
-    tell_codela([l.get("id") for l in pick if l.get("id")], "paused" if kind == "write" and first_look else "read",
-                new_facts)
+    tell_codela([l.get("id") for l in pick + related if l.get("id")],
+                "paused" if kind == "write" and first_look else "read", new_facts)
+
+
+def elsewhere(files, text, written):
+    """Lessons about other files whose code words (`keys`) the new code uses, best match first, then the most severe.
+    Only for production code: tests, docs and the agents' own files get none (NOT_CODE)."""
+    if not text or not any(not NOT_CODE.search(r) for r in written):
+        return []
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    found, at = {}, {}
+    for path, ls in files.items():
+        if path == "*":
+            continue                  # the team's code-word rules: already matched against every change (`wide`)
+        for l in ls:
+            if not isinstance(l, dict):
+                continue
+            i = l.get("id")
+            at.setdefault(i, []).append(path)
+            if i not in found:
+                n = score(l, text)
+                found[i] = (-n, order.get(l.get("severity"), 4), len(found), l) if n else None
+    out = []
+    for i, hit in sorted(((i, h) for i, h in found.items() if h), key=lambda x: x[1][:3]):
+        words = [str(k).strip("/").split(".")[0] for k in hit[3].get("keys") or [] if str(k).strip("/") in text]
+        about = next((p for p in at[i] if any(w and w in p for w in words)), at[i][0])   # the file it names, if any
+        out.append(dict(hit[3], about=about))
+    return out
+
+
+def related_text(related, written):
+    where = "this file" if len(written) == 1 else "these files"
+    if any(l.get("imported") for l in related):
+        head = (f"Codela: no lesson is about {where} yet, but your change uses code that your team's rules and "
+                "Codela's lessons about other files in this repo are about. Check it against them, and open the file "
+                "each one points to for the details:")
+    else:
+        head = (f"Codela: no lesson is about {where} yet, but your change uses code that these production lessons "
+                "about other files in this repo are about. Check it against them, and open a lesson's file for the "
+                "evidence and ways to fix it:")
+    return "\n".join([head] + [f"- [{l.get('severity', '')}] {l.get('summary', '')} → {l.get('file', '')} (about "
+                               f"{l.get('about', '')})" for l in related])
 
 
 def facts_text(rels, facts):
     """How the files' code behaves in production (measured by Codela over the last week, read daily)."""
     lines = [f"Codela: how {', '.join(rels)} behave{'s' if len(rels) == 1 else ''} in production (measured by Codela "
-             "over the last week):"]
+             f"{facts_when()}):"]
     for rel in rels:
         lines += [f"- {line}" for line in facts.get(rel) or [] if isinstance(line, str)][:5]
     lines.append("Keep busy and slow paths fast: don't add database queries or calls to other services to them, and "
                  "don't add work inside loops there.")
     return "\n".join(lines)
+
+
+def facts_when():
+    return f"over the 7 days to {FACTS_AS_OF}" if FACTS_AS_OF else "over the last week"
 
 
 def changed_text(tool, args, command):
@@ -468,8 +542,8 @@ def score(lesson, text):
         return 0
     n = 0
     for k in lesson.get("keys") or []:
-        if not isinstance(k, str) or not k:
-            continue
+        if not isinstance(k, str) or not k or k.strip("/") not in text:
+            continue                  # not there at all: no pattern to build (new code is matched against every lesson)
         if "/" in k:   # a route or path: whole segments, with or without its leading slash
             core = re.escape(k.strip("/"))
             n += re.search(r"(?:(?<=/)|(?<![A-Za-z0-9_./-]))" + core + r"(?![A-Za-z0-9_/-])", text) is not None

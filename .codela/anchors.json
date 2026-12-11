@@ -1,40 +1,8 @@
 {
  "version": 2,
  "files": {
-  "Dockerfile": [
-   {
-    "id": "e8bc1b49-2a84-4687-b3eb-151f6a15bc35",
-    "severity": "medium",
-    "summary": "The bot loop needs at least a 1s pause and doubling backoff up to 60s after failed cycles, Kalshi 429s or SofaScore 403s; never a fixed sleep.",
-    "file": ".codela/lessons/tennis-compounder-loop-must-enforce-a-minimum-paus-bcbd27.md",
-    "keys": [
-     "interval",
-     "needs_backoff",
-     "_pause_for_next_cycle",
-     "loop_pace",
-     "MIN_LOOP_PAUSE_SECONDS",
-     "BOT_INTERVAL",
-     "from",
-     "_run_once",
-     "_run_forever",
-     "--interval"
-    ]
-   }
-  ],
   "cli.py": [
    {
-    "id": "4b6147d1-78b7-4fb9-a467-3c43f7cc61fc",
-    "severity": "medium",
-    "summary": "Tennis cycles read scores first and skip Kalshi when idle. Portfolio state is cached and synced every KALSHI_SYNC_SECONDS; only an open market's bid is polled.",
-    "file": ".codela/lessons/tennis-cycle-must-not-call-kalshi-unless-there-is--52c647.md",
-    "keys": [
-     "KALSHI_SYNC_SECONDS",
-     "BOT_INTERVAL",
-     "__init__",
-     "_sync_seconds"
-    ]
-   },
-   {
     "id": "e8bc1b49-2a84-4687-b3eb-151f6a15bc35",
     "severity": "medium",
     "summary": "The bot loop needs at least a 1s pause and doubling backoff up to 60s after failed cycles, Kalshi 429s or SofaScore 403s; never a fixed sleep.",
@@ -50,58 +18,13 @@
      "_run_once",
      "_run_forever",
      "--interval"
-    ]
-   }
-  ],
-  "env.template": [
-   {
-    "id": "4b6147d1-78b7-4fb9-a467-3c43f7cc61fc",
-    "severity": "medium",
-    "summary": "Tennis cycles read scores first and skip Kalshi when idle. Portfolio state is cached and synced every KALSHI_SYNC_SECONDS; only an open market's bid is polled.",
-    "file": ".codela/lessons/tennis-cycle-must-not-call-kalshi-unless-there-is--52c647.md",
-    "keys": [
-     "KALSHI_SYNC_SECONDS",
-     "BOT_INTERVAL",
-     "__init__",
-     "_sync_seconds"
-    ]
-   },
-   {
-    "id": "e8bc1b49-2a84-4687-b3eb-151f6a15bc35",
-    "severity": "medium",
-    "summary": "The bot loop needs at least a 1s pause and doubling backoff up to 60s after failed cycles, Kalshi 429s or SofaScore 403s; never a fixed sleep.",
-    "file": ".codela/lessons/tennis-compounder-loop-must-enforce-a-minimum-paus-bcbd27.md",
-    "keys": [
-     "interval",
-     "needs_backoff",
-     "_pause_for_next_cycle",
-     "loop_pace",
-     "MIN_LOOP_PAUSE_SECONDS",
-     "BOT_INTERVAL",
-     "from",
-     "_run_once",
-     "_run_forever",
-     "--interval"
-    ]
-   }
-  ],
-  "railway.json": [
-   {
-    "id": "e8bc1b49-2a84-4687-b3eb-151f6a15bc35",
-    "severity": "medium",
-    "summary": "The bot loop needs at least a 1s pause and doubling backoff up to 60s after failed cycles, Kalshi 429s or SofaScore 403s; never a fixed sleep.",
-    "file": ".codela/lessons/tennis-compounder-loop-must-enforce-a-minimum-paus-bcbd27.md",
-    "keys": [
-     "interval",
-     "needs_backoff",
-     "_pause_for_next_cycle",
-     "loop_pace",
-     "MIN_LOOP_PAUSE_SECONDS",
-     "BOT_INTERVAL",
-     "from",
-     "_run_once",
-     "_run_forever",
-     "--interval"
+    ],
+    "topics": [
+     "tennis loop",
+     "safe compounder loop",
+     "kalshi client",
+     "sofascore client",
+     "loop pace"
     ]
    }
   ],
@@ -117,6 +40,13 @@
      "salt_length",
      "DIGEST_LENGTH",
      "kalshi_client"
+    ],
+    "topics": [
+     "kalshi signing",
+     "accounts page",
+     "account test",
+     "request signer",
+     "key upload"
     ]
    }
   ],
@@ -132,68 +62,17 @@
      "salt_length",
      "DIGEST_LENGTH",
      "kalshi_client"
-    ]
-   },
-   {
-    "id": "e8bc1b49-2a84-4687-b3eb-151f6a15bc35",
-    "severity": "medium",
-    "summary": "The bot loop needs at least a 1s pause and doubling backoff up to 60s after failed cycles, Kalshi 429s or SofaScore 403s; never a fixed sleep.",
-    "file": ".codela/lessons/tennis-compounder-loop-must-enforce-a-minimum-paus-bcbd27.md",
-    "keys": [
-     "interval",
-     "needs_backoff",
-     "_pause_for_next_cycle",
-     "loop_pace",
-     "MIN_LOOP_PAUSE_SECONDS",
-     "BOT_INTERVAL",
-     "from",
-     "_run_once",
-     "_run_forever",
-     "--interval"
+    ],
+    "topics": [
+     "kalshi signing",
+     "accounts page",
+     "account test",
+     "request signer",
+     "key upload"
     ]
    }
   ],
-  "src/clients/private_key.py": [
-   {
-    "id": "e8bc1b49-2a84-4687-b3eb-151f6a15bc35",
-    "severity": "medium",
-    "summary": "The bot loop needs at least a 1s pause and doubling backoff up to 60s after failed cycles, Kalshi 429s or SofaScore 403s; never a fixed sleep.",
-    "file": ".codela/lessons/tennis-compounder-loop-must-enforce-a-minimum-paus-bcbd27.md",
-    "keys": [
-     "interval",
-     "needs_backoff",
-     "_pause_for_next_cycle",
-     "loop_pace",
-     "MIN_LOOP_PAUSE_SECONDS",
-     "BOT_INTERVAL",
-     "from",
-     "_run_once",
-     "_run_forever",
-     "--interval"
-    ]
-   }
-  ],
-  "src/clients/sofascore_client.py": [
-   {
-    "id": "e8bc1b49-2a84-4687-b3eb-151f6a15bc35",
-    "severity": "medium",
-    "summary": "The bot loop needs at least a 1s pause and doubling backoff up to 60s after failed cycles, Kalshi 429s or SofaScore 403s; never a fixed sleep.",
-    "file": ".codela/lessons/tennis-compounder-loop-must-enforce-a-minimum-paus-bcbd27.md",
-    "keys": [
-     "interval",
-     "needs_backoff",
-     "_pause_for_next_cycle",
-     "loop_pace",
-     "MIN_LOOP_PAUSE_SECONDS",
-     "BOT_INTERVAL",
-     "from",
-     "_run_once",
-     "_run_forever",
-     "--interval"
-    ]
-   }
-  ],
-  "src/journal/account_store.py": [
+  "src/clients/kalshi_ws.py": [
    {
     "id": "491646ae-9168-4f46-840a-bf760ac81126",
     "severity": "high",
@@ -205,6 +84,13 @@
      "salt_length",
      "DIGEST_LENGTH",
      "kalshi_client"
+    ],
+    "topics": [
+     "kalshi signing",
+     "accounts page",
+     "account test",
+     "request signer",
+     "key upload"
     ]
    }
   ],
@@ -221,23 +107,17 @@
      "Sec-Fetch-Site",
      "Referrer-Policy",
      "no-referrer"
+    ],
+    "topics": [
+     "dashboard login",
+     "login form",
+     "origin check",
+     "security headers",
+     "session cookie"
     ]
    }
   ],
   "src/journal/web.py": [
-   {
-    "id": "491646ae-9168-4f46-840a-bf760ac81126",
-    "severity": "high",
-    "summary": "Kalshi keys can be Ed25519 (dashboard default) or RSA. Sign timestamp+METHOD+path (no query) with Ed25519 directly, or with RSA-PSS SHA-256.",
-    "file": ".codela/lessons/kalshi-request-signing-must-support-both-ed25519-a-4cb55e.md",
-    "keys": [
-     "_sign_request",
-     "sign_kalshi_message",
-     "salt_length",
-     "DIGEST_LENGTH",
-     "kalshi_client"
-    ]
-   },
    {
     "id": "539fc83f-ad8b-4a6f-a305-b546c2a0b899",
     "severity": "high",
@@ -250,26 +130,13 @@
      "Sec-Fetch-Site",
      "Referrer-Policy",
      "no-referrer"
-    ]
-   }
-  ],
-  "src/strategies/safe_compounder.py": [
-   {
-    "id": "e8bc1b49-2a84-4687-b3eb-151f6a15bc35",
-    "severity": "medium",
-    "summary": "The bot loop needs at least a 1s pause and doubling backoff up to 60s after failed cycles, Kalshi 429s or SofaScore 403s; never a fixed sleep.",
-    "file": ".codela/lessons/tennis-compounder-loop-must-enforce-a-minimum-paus-bcbd27.md",
-    "keys": [
-     "interval",
-     "needs_backoff",
-     "_pause_for_next_cycle",
-     "loop_pace",
-     "MIN_LOOP_PAUSE_SECONDS",
-     "BOT_INTERVAL",
-     "from",
-     "_run_once",
-     "_run_forever",
-     "--interval"
+    ],
+    "topics": [
+     "dashboard login",
+     "login form",
+     "origin check",
+     "security headers",
+     "session cookie"
     ]
    }
   ],
@@ -284,64 +151,13 @@
      "BOT_INTERVAL",
      "__init__",
      "_sync_seconds"
-    ]
-   },
-   {
-    "id": "e8bc1b49-2a84-4687-b3eb-151f6a15bc35",
-    "severity": "medium",
-    "summary": "The bot loop needs at least a 1s pause and doubling backoff up to 60s after failed cycles, Kalshi 429s or SofaScore 403s; never a fixed sleep.",
-    "file": ".codela/lessons/tennis-compounder-loop-must-enforce-a-minimum-paus-bcbd27.md",
-    "keys": [
-     "interval",
-     "needs_backoff",
-     "_pause_for_next_cycle",
-     "loop_pace",
-     "MIN_LOOP_PAUSE_SECONDS",
-     "BOT_INTERVAL",
-     "from",
-     "_run_once",
-     "_run_forever",
-     "--interval"
-    ]
-   }
-  ],
-  "src/utils/kalshi_fees.py": [
-   {
-    "id": "e8bc1b49-2a84-4687-b3eb-151f6a15bc35",
-    "severity": "medium",
-    "summary": "The bot loop needs at least a 1s pause and doubling backoff up to 60s after failed cycles, Kalshi 429s or SofaScore 403s; never a fixed sleep.",
-    "file": ".codela/lessons/tennis-compounder-loop-must-enforce-a-minimum-paus-bcbd27.md",
-    "keys": [
-     "interval",
-     "needs_backoff",
-     "_pause_for_next_cycle",
-     "loop_pace",
-     "MIN_LOOP_PAUSE_SECONDS",
-     "BOT_INTERVAL",
-     "from",
-     "_run_once",
-     "_run_forever",
-     "--interval"
-    ]
-   }
-  ],
-  "src/utils/logging_setup.py": [
-   {
-    "id": "e8bc1b49-2a84-4687-b3eb-151f6a15bc35",
-    "severity": "medium",
-    "summary": "The bot loop needs at least a 1s pause and doubling backoff up to 60s after failed cycles, Kalshi 429s or SofaScore 403s; never a fixed sleep.",
-    "file": ".codela/lessons/tennis-compounder-loop-must-enforce-a-minimum-paus-bcbd27.md",
-    "keys": [
-     "interval",
-     "needs_backoff",
-     "_pause_for_next_cycle",
-     "loop_pace",
-     "MIN_LOOP_PAUSE_SECONDS",
-     "BOT_INTERVAL",
-     "from",
-     "_run_once",
-     "_run_forever",
-     "--interval"
+    ],
+    "topics": [
+     "tennis cycle",
+     "kalshi sync",
+     "tennis set3",
+     "call counter",
+     "bot interval"
     ]
    }
   ],
@@ -362,6 +178,13 @@
      "_run_once",
      "_run_forever",
      "--interval"
+    ],
+    "topics": [
+     "tennis loop",
+     "safe compounder loop",
+     "kalshi client",
+     "sofascore client",
+     "loop pace"
     ]
    }
   ]
