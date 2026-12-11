@@ -3,13 +3,15 @@
 
     python3 .codela/lessons_for.py app/payments.py web/src/cart.ts
 
-Prints the lessons about those files (from .codela/anchors.json, which Codela keeps up to date) and, when a Codela key
-is available, how that code behaves in production right now (requests, speed, errors), from Codela's production facts.
+Prints the lessons about those files and how that code behaves in production (requests, speed, errors, database
+calls), both from .codela/anchors.json, which Codela keeps up to date: no key, no sign-in, no network. Codela records
+production numbers for the files behind busy, slow or failing pages.
 
 For agents that can't run Codela's before-edit hook or its MCP tool (Codex cloud, other agents): run it before you
-change a file. The key is read from CODELA_KEY. In Codex cloud, save it as an HTTP secret named CODELA_KEY for
-api.usecodela.com: the agent only ever sees a placeholder, and the network swaps in the real key. In a Claude Code
-cloud session with Codela's network secret, no variable is needed. The key goes to api.usecodela.com and nowhere else.
+change a file. A Codela key made earlier still works (CODELA_KEY, or a Claude Code cloud session's network secret): then
+files without recorded numbers are also looked up live, and the key goes to api.usecodela.com and nowhere else. New keys
+aren't made any more: for live numbers, sign in to Codela's production_facts tool from Claude Code, Cursor or Codex on
+your computer (https://usecodela.com/docs/agent-tools).
 Standard library only. Managed by Codela (usecodela.com): edits here are replaced on the next update.
 """
 import json
@@ -20,6 +22,10 @@ import sys
 
 API = "https://api.usecodela.com/mcp"
 TIMEOUT = 20
+DOCS = "https://usecodela.com/docs/agent-tools"   # signing in to the production_facts tool from a local agent
+# Where live numbers come from now: new keys aren't made any more (Dec 2026), so never send an agent to set one up.
+LIVE = ("For live numbers on any file, sign in to Codela's production_facts tool from Claude Code, Cursor or Codex on "
+        f"your computer ({DOCS}); cloud sessions can't sign in.")
 
 
 def repo_root():
@@ -97,11 +103,12 @@ def facts_text(rels, repo, headers):
                       "params": {"name": "production_facts", "arguments": args}}, headers)
     except Exception as e:
         code = getattr(e, "code", None)
-        why = (("no Codela key was sent (add Codela's network secret: Set up your coding agents on the Codela "
-                "dashboard)" if not headers else "the key was refused (check CODELA_KEY)") if code in (401, 403)
+        if not headers and code in (None, 401, 403):   # a cloud session without a key made earlier: nothing to set up
+            return f"Live production numbers: not available, this session has no Codela key. {LIVE}"
+        why = ("the key was refused (check CODELA_KEY)" if code in (401, 403)
                else "api.usecodela.com isn't reachable from here (allow it in the environment's internet access)"
                if code is None else f"Codela answered {code}")
-        return f"Production numbers: not available, {why}."
+        return f"Live production numbers: not available, {why}."
     result = reply.get("result") or {}
     text = "\n".join(c.get("text", "") for c in result.get("content") or [] if c.get("type") == "text").strip()
     if reply.get("error") or not text:
@@ -152,9 +159,9 @@ def main(argv):
                 print(f"- {r}: {line}" if len(known) > 1 else f"- {line}")
     headers = key_header()
     if headers is None:
-        if not known:
-            print("\nProduction numbers: set CODELA_KEY to see how this code behaves in production "
-                  "(see Set up your coding agents on the Codela dashboard).")
+        if rels and not known:
+            print("\nProduction numbers: none recorded for these files (Codela records the files behind busy, slow or "
+                  f"failing pages). {LIVE}")
     elif rels and len(known) < len(rels):
         print("\n" + facts_text(rels, repo_name(root), headers))
     tell_codela(ids, headers)
