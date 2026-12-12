@@ -65,6 +65,11 @@ def lessons_text(rels, files):
         for l in mine:
             seen.add(l.get("id"))
             out.append(f"- [{l.get('severity', '')}] {l.get('summary', '')} → {l.get('file', '')}")
+            places = [p for p in (l.get("elsewhere") or []) if isinstance(p, str) and p][:6]
+            if places:   # Codela's look-alike search (private repos only): tell the person, ask before fixing
+                out.append("  Codela also found the same mistake in existing code: " +
+                           ", ".join(f"`{p}`" for p in places) + ". Don't change those unasked: when you're done, "
+                           "tell the person and ask whether to fix them too.")
     if not out:
         return "Codela has no lessons about these files. The rules in .codela/lessons.md still apply.", []
     out.insert(0, "Codela: this repo learned these lessons in production. Follow them in your change, and open a "
