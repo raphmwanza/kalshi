@@ -35,6 +35,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 
@@ -73,6 +74,18 @@ HEREDOC = re.compile(r"""<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1""")
 # A here-document fed to one of these is a script (code that may write files), not message text.
 INTERPRETER = re.compile(r"(?:^|[\s/])(?:python[0-9.]*|node|deno|bun|ruby|perl|bash|sh|zsh)(?:\s|$)")
 SEPARATOR = re.compile(r"&&|\|\||;|\||\(|\n")   # between commands: the here-document belongs to the last one
+# Pause only when the change clearly does what a lesson is about: it contains one of the lesson's specific code words
+# (`strong_hits`). Replaying Codela's own last 80 changes (Dec 2026), the old rule paused on 203 file edits, half of them
+# with no lesson matching the change; this one pauses on 40, about 8 in 10 of them relevant (a hand check of samples).
+STRONG_MIN_LEN = 6        # "start", "own", "regression"… say nothing
+STRONG_MAX_LESSONS = 2    # a code word in many lessons' keys says little about any one of them
+STRONG_MAX_FILES = 4      # used in more code files than this (git grep): touching it says little either
+CODE_SHAPE = re.compile(r"[_.(]|[a-z][A-Z]|^/?[\w-]+/[\w-]+|[A-Z]{3,}")   # snake_case, dotted, camelCase, a route, CONST
+# A shell command writes a file it names only when the file is where its output goes or what a writing tool changes:
+# a command that only mentions it (a prompt, a grep, a cat) reads it.
+REDIRECT = re.compile(r"(?<![0-9&])>>?\s*(['\"]?)([^\s'\";&|)]+)\1")
+WRITE_TOOL = re.compile(r"\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\b(cp|mv|dd|truncate|patch|ed|ex|install|rsync)\b|"
+                        r"\bgit\s+(apply|checkout|restore)\b|\bapply_patch\b")
 LEADING_CD = re.compile(r"""^\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)""")
 # The files a Codex patch touches: "*** Update File: path", "*** Add File: …", "*** Delete File: …", "*** Move to: …".
 PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$", re.M)
@@ -169,6 +182,78 @@ def named_files(command, files, root):
             if rel in found:
                 break
     return found
+
+
+def writes_to(command, rel, root, cwd):
+    """Whether a shell command may write `rel`: a redirection into it, a writing tool (sed -i, cp/mv, tee…) or a script
+    (python -c, a here-document fed to an interpreter) in the part of the command that names it. A command that only
+    mentions the file elsewhere (a prompt, an argument, output sent to another file) doesn't."""
+    for m in HEREDOC.finditer(command):   # python3 - <<EOF … EOF naming the file: the script may write it
+        head = SEPARATOR.split(command[:m.start()])[-1]
+        if INTERPRETER.search(head) and named_files(command[m.end():], {rel: []}, root):
+            return True
+    for seg in segments(NOT_A_FILE.sub(" ", command)):
+        if not named_files(seg, {rel: []}, root):
+            continue
+        for _, target in REDIRECT.findall(seg):
+            if relative(target, root, cwd) == rel:
+                return True
+        if WRITE_TOOL.search(seg) or INTERPRETER.search(seg):
+            return True
+    return False
+
+
+def segments(command):
+    """The command's parts between &&, ||, ;, | and newlines, never splitting inside quotes (sed 's/f(x)/g(x)/' file)."""
+    out, cur, quote, i = [], [], "", 0
+    while i < len(command):
+        c = command[i]
+        if quote:
+            cur.append(c)
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+            cur.append(c)
+        elif command.startswith(("&&", "||"), i) or c in ";|\n":
+            out.append("".join(cur))
+            cur = []
+            i += 2 if command.startswith(("&&", "||"), i) else 1
+            continue
+        else:
+            cur.append(c)
+        i += 1
+    out.append("".join(cur))
+    return [x for x in out if x.strip()]
+
+
+def spread(key, root, cache):
+    """In how many code files the word appears (git grep; lesson files, docs and tests left out). Cached per session.
+    No git, or too slow: 0, so the word still counts (a missed pause costs more than an extra one)."""
+    if key in cache:
+        return cache[key]
+    try:
+        out = subprocess.run(["git", "grep", "-l", "-F", "-e", key, "--", ".", ":!.codela", ":!*.md", ":!*.mdx"],
+                             cwd=root, capture_output=True, text=True, timeout=2).stdout
+        n = sum(1 for f in out.splitlines() if f and not NOT_CODE.search(f))
+    except Exception:
+        n = 0
+    cache[key] = n
+    return n
+
+
+def strong_hits(lesson, text, root, lesson_count, own, cache):
+    """The lesson's specific code words the change contains: long enough, shaped like code, not the edited file's own
+    name, in few lessons' keys and few code files. Any → the change is about what the lesson is about."""
+    hits = []
+    for k in lesson.get("keys") or []:
+        if not isinstance(k, str) or len(k.strip("/")) < STRONG_MIN_LEN or k in own:
+            continue
+        if lesson_count.get(k, 0) > STRONG_MAX_LESSONS or not CODE_SHAPE.search(k) or score({"keys": [k]}, text) <= 0:
+            continue
+        if spread(k, root, cache) <= STRONG_MAX_FILES:
+            hits.append(k)
+    return hits
 
 
 def stem(w):
@@ -358,7 +443,7 @@ def main():
             sub = os.path.relpath(cwd, root).replace(os.sep, "/") + "/"
             inner = {k[len(sub):]: v for k, v in named_in.items() if k.startswith(sub)}
             rels += [sub + r for r in named_files(command, inner, cwd) if sub + r not in rels]
-        kind = "write" if WRITES.search(command) else "read"
+        kind = "write" if WRITES.search(command) and any(writes_to(command, r, root, cwd) for r in rels) else "read"
     else:
         path = args.get("file_path") or args.get("notebook_path") or ""
         if not path:
@@ -408,17 +493,45 @@ def main():
         pick = (relevant + [l for _, _, l in scored if l not in relevant and l.get("id") not in seen])[:SHOW_AT_ONCE]
     else:            # seen before: only lessons that match this change and weren't shown yet
         pick = relevant[:SHOW_AT_ONCE]
+    strong, quiet, spread_cache = {}, [], dict(state.get("spread") or {})
+    noted = set(state.get("noted") or [])
+    if kind == "write" and pick:
+        # Pause only for a lesson the change is clearly about (strong_hits). Without one, the lessons the change matches
+        # at all go in as context, and the rest wait: a one-line note says the file has lessons, once per session.
+        in_lessons = {}
+        for ls in files.values():
+            for l in ls:
+                for k in set(l.get("keys") or []):
+                    in_lessons.setdefault(k, set()).add(l.get("id"))
+        count = {k: len(v) for k, v in in_lessons.items()}
+        own = {os.path.splitext(os.path.basename(r.rstrip("/")))[0] for r in rels}
+        # A lesson with no code words at all (older anchors) can't be matched: it pauses as before.
+        strong = {l.get("id"): h for l in pick if l not in wide   # the team's repo-wide rules: context, never a pause
+                  for h in ((strong_hits(l, text, root, count, own, spread_cache) if l.get("keys") else ["(any)"]),) if h}
+        if not strong:
+            quiet = [r for r in rels if r not in noted and r not in seen_files]
+            pick = [l for l in pick if score(l, text) > 0]
     shown_ids = {l.get("id") for l in pick}
     related = [l for l in related if l.get("id") not in seen and l.get("id") not in shown_ids][:SHOW_RELATED]
-    if not pick and not related and not new_facts:
+    if not pick and not related and not new_facts and not quiet:
         return
     if pick:
         seen_files.update(rels)
+    noted.update(quiet)
     seen.update(l.get("id") for l in pick + related)
     seen_facts.update(new_facts)
     with open(state_path, "w", encoding="utf-8") as f:
         json.dump({"files": sorted(seen_files), "lessons": sorted(i for i in seen if i),
-                   "facts": sorted(seen_facts)}, f)
+                   "facts": sorted(seen_facts), "noted": sorted(noted), "spread": spread_cache}, f)
+    if quiet and not pick and not related and not new_facts:   # lessons about the file, none about this change
+        n = sum(len(by_file.get(r) or []) for r in quiet)
+        how = (f"python3 .codela/lessons_for.py {' '.join(quiet)}" if os.path.exists(os.path.join(root, ".codela",
+               "lessons_for.py")) else ".codela/lessons.md")
+        sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext":
+            f"Codela: {n} production lesson{'s are' if n != 1 else ' is'} about {', '.join(quiet)}; none is about what "
+            f"this change touches. `{how}` lists them if your change goes further."}}))
+        sys.stdout.flush()
+        return
     if related and not pick:   # new code using what lessons about other files are about: context, never a pause
         text_out = related_text(related, written)
         if new_facts:
@@ -444,6 +557,7 @@ def main():
                  "and open a lesson's file for the evidence and ways to fix it:"]
     for i, l in enumerate(pick, 1):
         lines.append(f"{i}. [{l.get('severity', '')}] {l.get('summary', '')} → {l.get('file', '')}")
+        lines += elsewhere_line(l)
     more = [l for l in candidates[:shown_for] if l.get("id") not in seen]
     if more:
         how = (f"python3 .codela/lessons_for.py {' '.join(rels)}" if os.path.exists(os.path.join(root, ".codela",
@@ -455,7 +569,8 @@ def main():
         text_out += "\n" + related_text(related, written)
     if new_facts:
         text_out += "\n" + facts_text(new_facts, facts)
-    if kind == "write" and first_look:
+    if kind == "write" and strong and first_look:   # the change does what a lesson is about and the file wasn't read
+        # first: pause once so the agent checks it
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                       "permissionDecisionReason": text_out + "\nCodela paused this once so you can check "
                                       "your change against these lessons. Then run it again."}}
@@ -464,7 +579,17 @@ def main():
     sys.stdout.write(json.dumps(out))
     sys.stdout.flush()
     tell_codela([l.get("id") for l in pick + related if l.get("id")],
-                "paused" if kind == "write" and first_look else "read", new_facts)
+                "paused" if kind == "write" and strong and first_look else "read", new_facts)
+
+
+def elsewhere_line(l):
+    """Where Codela found the same mistake still in existing code (anchors "elsewhere", private repos only): the agent
+    tells the person and asks, never changes those places unasked."""
+    places = [p for p in (l.get("elsewhere") or []) if isinstance(p, str) and p][:6]
+    if not places:
+        return []
+    return ["   Codela also found the same mistake in existing code: " + ", ".join(f"`{p}`" for p in places) +
+            ". Don't change those unasked: when you're done, tell the person and ask whether to fix them too."]
 
 
 def elsewhere(files, text, written):
