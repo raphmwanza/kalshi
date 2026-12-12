@@ -50,6 +50,29 @@
     ]
    }
   ],
+  "src/clients/espn_tennis.py": [
+   {
+    "id": "d35440fb-f82f-43e6-a654-6015d2e47a7f",
+    "severity": "high",
+    "summary": "SofaScore can block live-score fetches. Keep the Chrome UA matching curl_cffi impersonation, the optional proxy and ESPN fallback, and open no trades if both fail.",
+    "file": ".codela/lessons/sofascore-live-scores-get-blocked-keep-the-chrome--e697b3.md",
+    "keys": [
+     "curl_cffi",
+     "SOFASCORE_PROXY_URL",
+     "sofascore_client",
+     "_DEFAULT_HEADERS",
+     "espn_tennis",
+     "ESPN_SCOREBOARDS"
+    ],
+    "topics": [
+     "sofascore client",
+     "espn fallback",
+     "tennis strategy",
+     "live scores",
+     "proxy setting"
+    ]
+   }
+  ],
   "src/clients/kalshi_client.py": [
    {
     "id": "491646ae-9168-4f46-840a-bf760ac81126",
@@ -94,6 +117,29 @@
     ]
    }
   ],
+  "src/clients/sofascore_client.py": [
+   {
+    "id": "d35440fb-f82f-43e6-a654-6015d2e47a7f",
+    "severity": "high",
+    "summary": "SofaScore can block live-score fetches. Keep the Chrome UA matching curl_cffi impersonation, the optional proxy and ESPN fallback, and open no trades if both fail.",
+    "file": ".codela/lessons/sofascore-live-scores-get-blocked-keep-the-chrome--e697b3.md",
+    "keys": [
+     "curl_cffi",
+     "SOFASCORE_PROXY_URL",
+     "sofascore_client",
+     "_DEFAULT_HEADERS",
+     "espn_tennis",
+     "ESPN_SCOREBOARDS"
+    ],
+    "topics": [
+     "sofascore client",
+     "espn fallback",
+     "tennis strategy",
+     "live scores",
+     "proxy setting"
+    ]
+   }
+  ],
   "src/journal/session.py": [
    {
     "id": "539fc83f-ad8b-4a6f-a305-b546c2a0b899",
@@ -114,6 +160,29 @@
      "origin check",
      "security headers",
      "session cookie"
+    ]
+   },
+   {
+    "id": "46c9d814-7499-4b00-bcc3-eb75c48667b8",
+    "severity": "medium",
+    "summary": "Behind Railway's edge proxy, the request Host is the internal upstream. Origin/CSRF checks must also accept X-Forwarded-Proto+Host or DASHBOARD_PUBLIC_URL.",
+    "file": ".codela/lessons/railway-proxy-host-not-browser-origin-b87f08.md",
+    "keys": [
+     "DASHBOARD_PUBLIC_URL",
+     "origin_ok",
+     "forwarded_allow_ips",
+     "_origin_for",
+     "forwarded_proto",
+     "forwarded_host",
+     "dashboard_public_origin",
+     "Host"
+    ],
+    "topics": [
+     "dashboard login",
+     "origin check",
+     "railway proxy",
+     "login post",
+     "dashboard env"
     ]
    }
   ],
@@ -137,6 +206,29 @@
      "origin check",
      "security headers",
      "session cookie"
+    ]
+   },
+   {
+    "id": "46c9d814-7499-4b00-bcc3-eb75c48667b8",
+    "severity": "medium",
+    "summary": "Behind Railway's edge proxy, the request Host is the internal upstream. Origin/CSRF checks must also accept X-Forwarded-Proto+Host or DASHBOARD_PUBLIC_URL.",
+    "file": ".codela/lessons/railway-proxy-host-not-browser-origin-b87f08.md",
+    "keys": [
+     "DASHBOARD_PUBLIC_URL",
+     "origin_ok",
+     "forwarded_allow_ips",
+     "_origin_for",
+     "forwarded_proto",
+     "forwarded_host",
+     "dashboard_public_origin",
+     "Host"
+    ],
+    "topics": [
+     "dashboard login",
+     "origin check",
+     "railway proxy",
+     "login post",
+     "dashboard env"
     ]
    }
   ],
