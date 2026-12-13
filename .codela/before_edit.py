@@ -17,7 +17,11 @@ where its paths are. A script fed to python, node, bash… through a here-docume
 When a person sends a request (UserPromptSubmit, Claude Code and Codex), it briefs the agent before any file is
 opened: the few lessons whose plain names (`topics`) or code words the request mentions, or that are about a file it
 names; how the pages it mentions behave in production; and, once per session, how the repo's latest changes did.
-Nothing is said when nothing matches.
+Nothing is said when nothing matches. At most every few minutes (LIVE_EVERY_S) it also asks Codela, with the repo's
+report token and a short timeout (LIVE_TIMEOUT), for the repo's open production problems, and tells the agent about the
+ones this copy of the repo doesn't have yet (a session already open, or a copy not pulled): once per session each, and
+`python3 .codela/lessons_for.py --fix <id>` prints the task when the person wants it fixed. No network, no answer in
+time, anything odd: nothing is said.
 
 A file can have many lessons; the hook shows the few (SHOW_AT_ONCE) whose code words (`keys` in anchors.json) appear in
 what's being changed, then the most severe, and says how many more there are. A lesson that matches a later edit is
@@ -38,14 +42,20 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 API = "https://api.usecodela.com/api/agent-events"
-REPORT = ""          # the repo's write-only report token, read from anchors.json
+REPORT = ""          # the repo's report token, read from anchors.json (counts lessons, reads its open problems)
 FACTS_AS_OF = ""     # the day the production facts' week ends ("Dec 9"), read from anchors.json
 SHOW_AT_ONCE = 3
 SHOW_RELATED = 2     # lessons about other files shown for new code that uses their code words
 BRIEF_AT_ONCE = 3       # lessons in the task-start briefing
 BRIEF_FACTS = 3         # production fact lines in it
+LIVE_API = "https://api.usecodela.com/api/agent/open-problems"
+LIVE_EVERY_S = 300      # ask Codela for open production problems at most this often per session
+LIVE_TIMEOUT = 1.5      # …and never wait longer than this for it (the person is waiting for their reply)
+TASK_ID = re.compile(r"^[0-9a-f]{8}$")
 # Words that say nothing about which part of the product a request is about.
 STOP = set("""a an the and or but if then else when while of to in on at by for with from into onto over under as is are
 was were be been being it its this that these those there here we you they i he she them our your their my me us do does
@@ -294,8 +304,9 @@ def topic_score(topics, asked):
     return n
 
 
-def brief(data, root, anchors):
-    """The task-start briefing (UserPromptSubmit): what this repo learned in production about what's being asked."""
+def brief(data, root, anchors, live=None, told=None):
+    """The task-start briefing (UserPromptSubmit): what this repo learned in production about what's being asked, after
+    any open production problems this copy of the repo doesn't have yet (`live`, from live_problems)."""
     prompt = str(data.get("prompt") or "")
     files = anchors.get("files") or {}
     facts = anchors.get("facts") if isinstance(anchors.get("facts"), dict) else {}
@@ -338,9 +349,9 @@ def brief(data, root, anchors):
                 fact_files.append(rel)
     recent = anchors.get("recent") if isinstance(anchors.get("recent"), dict) and not state.get("recent") else None
     recent_line = recent_text(recent) if recent else ""
-    if not pick and not lines_facts and not recent_line:
+    if not pick and not lines_facts and not recent_line and not live:
         return
-    out = ["Codela, this repo's production memory, before you start:"]
+    out = ["Codela, this repo's production memory, before you start:"] + list(live or [])
     if pick:
         out.append("Lessons this repo learned in production about what's being asked (follow them; open a lesson's file "
                    "for the evidence and ways to fix it):")
@@ -357,7 +368,107 @@ def brief(data, root, anchors):
     sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
                                                         "additionalContext": "\n".join(out)}}))
     sys.stdout.flush()
-    tell_codela([l.get("id") for l in pick if l.get("id")], "brief", sorted(set(fact_files)))
+    tell_codela([l.get("id") for l in pick if l.get("id")], "brief", sorted(set(fact_files)), told)
+
+
+def within(fn, seconds):
+    """fn()'s result, or None when it raises or takes longer than `seconds`: the person's prompt never waits longer."""
+    box = []
+
+    def run():
+        try:
+            box.append(fn())
+        except Exception:
+            pass
+    t = threading.Thread(target=run, daemon=True)   # a daemon: left behind, it dies with this process
+    t.start()
+    t.join(max(0.0, seconds))
+    return box[0] if box else None
+
+
+def local_problems(root):
+    """The open production problems this copy of the repo already has: .codela/fixes/<id>.md files and the ones
+    .codela/lessons.md lists (which the agent loaded when the session started)."""
+    ids = set()
+    try:
+        ids |= {f[:-3] for f in os.listdir(os.path.join(root, ".codela", "fixes")) if TASK_ID.match(f[:-3])
+                and f.endswith(".md")}
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(root, ".codela", "lessons.md"), encoding="utf-8") as f:
+            ids |= set(re.findall(r"\.codela/fixes/([0-9a-f]{8})\.md", f.read()))
+    except Exception:
+        pass
+    return ids
+
+
+def fetch_problems():
+    """The repo's open production problems from Codela (GET, the repo's report token, no redirects followed)."""
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):   # the token goes to api.usecodela.com and nowhere else
+        def redirect_request(self, *a, **k):
+            return None
+    req = urllib.request.Request(LIVE_API, headers={"X-Codela-Report": REPORT, "Accept": "application/json",
+                                                    "User-Agent": "codela-before-edit/1"})
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=LIVE_TIMEOUT) as r:
+        return json.loads(r.read(200000).decode() or "{}")
+
+
+def live_problems(data, root, started):
+    """(lines for the briefing, ids told): open production problems Codela found that this copy of the repo doesn't have
+    yet. Asked at most every LIVE_EVERY_S per session, within LIVE_TIMEOUT; each problem told once per session. An agent
+    session started before Codela wrote the problem into the repo (or in a copy nobody pulled) never heard of it: the
+    owner got Codela's email about a new problem one night and their open Claude Code session said nothing (Dec 2026)."""
+    if not REPORT.startswith("cdc_"):
+        return [], []
+    session = str(data.get("session_id") or "")
+    state_path = os.path.join(tempfile.gettempdir(),
+                              "codela-live-" + hashlib.sha1(f"{session}:{root}".encode()).hexdigest())
+    try:
+        with open(state_path, encoding="utf-8") as f:
+            state = json.load(f)
+    except Exception:
+        state = {}
+    if not isinstance(state.get("local"), list):   # what this session's copy had when it started: later pulls don't
+        state["local"] = sorted(local_problems(root))   # put a problem in front of an agent that already loaded the files
+    now = time.time()
+    try:
+        due = now - float(state.get("asked") or 0) >= LIVE_EVERY_S
+    except Exception:
+        due = True
+    if due:
+        state["asked"] = now   # saved before asking: a slow or unreachable Codela is tried once per LIVE_EVERY_S at most
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    if not due:
+        return [], []
+    reply = within(fetch_problems, LIVE_TIMEOUT - (time.time() - started))
+    problems = reply.get("problems") if isinstance(reply, dict) else None
+    if not isinstance(problems, list):
+        return [], []
+    known = set(state["local"]) | set(state.get("told") or [])
+    new = [p for p in problems[:6] if isinstance(p, dict) and isinstance(p.get("id"), str) and TASK_ID.match(p["id"])
+           and p["id"] not in known and isinstance(p.get("line"), str) and p["line"].strip()]
+    if not new:
+        return [], []
+    state["told"] = sorted(set(state.get("told") or []) | {p["id"] for p in new})
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    one = len(new) == 1
+    lines = [f"Codela found {'a new production problem' if one else f'{len(new)} new production problems'} in this "
+             "repo since this copy of it was last updated (not in .codela/lessons.md here yet):"]
+    for p in new:
+        what = " ".join(p["line"].split())[:300]
+        lines.append(f"- {what} (Codela task {p['id']}" + (", not confirmed yet" if p.get("kind") == "look" else "") + ")")
+    how = (f"`python3 .codela/lessons_for.py --fix {new[0]['id'] if one else '<id>'}` prints the full task"
+           if os.path.exists(os.path.join(root, ".codela", "lessons_for.py"))
+           else "`git pull` brings the full task into .codela/fixes/<id>.md")
+    lines.append(f"Whatever the person asks, tell them about {'it' if one else 'them'} in a line or two at the start of "
+                 "your reply, then do what they asked. Say it once, not in every reply. Fix one only when they ask (and "
+                 f"one not confirmed yet: look into it first, and change no code until they agree): {how}.")
+    return lines, [p["id"] for p in new]
 
 
 RECENT_WORDS = {"fine": "fine", "together_fine": "fine (checked together with changes that went live minutes apart)",
@@ -395,6 +506,7 @@ def recent_text(recent):
 
 def main():
     global REPORT, FACTS_AS_OF
+    started = time.time()
     data = json.load(sys.stdin)
     if (data.get("hook_event_name") or "") == "UserPromptSubmit":
         root = repo_root(data)
@@ -402,7 +514,11 @@ def main():
             anchors = json.load(f)
         REPORT = anchors.get("report") if isinstance(anchors.get("report"), str) else ""
         FACTS_AS_OF = anchors.get("facts_as_of") if isinstance(anchors.get("facts_as_of"), str) else ""
-        brief(data, root, anchors)
+        try:
+            live, told = live_problems(data, root, started)
+        except Exception:
+            live, told = [], []
+        brief(data, root, anchors, live, told)
         return
     tool = data.get("tool_name") or ""
     args = data.get("tool_input") or {}
@@ -679,9 +795,9 @@ def score(lesson, text):
     return n
 
 
-def tell_codela(ids, how, facts=None):
+def tell_codela(ids, how, facts=None, problems=None):
     key = os.environ.get("CODELA_KEY", "")
-    if not (ids or facts) or not (key or REPORT or os.environ.get("CLAUDE_CODE_REMOTE")):
+    if not (ids or facts or problems) or not (key or REPORT or os.environ.get("CLAUDE_CODE_REMOTE")):
         return
     import urllib.request
     headers = {"Content-Type": "application/json", "User-Agent": "codela-before-edit/1"}
@@ -689,7 +805,8 @@ def tell_codela(ids, how, facts=None):
         headers["X-Codela-Key"] = key
     if REPORT.startswith("cdc_"):
         headers["X-Codela-Report"] = REPORT
-    body = {"lesson_ids": ids, "how": how, **({"facts": list(facts)[:5]} if facts else {})}
+    body = {"lesson_ids": ids, "how": how, **({"facts": list(facts)[:5]} if facts else {}),
+            **({"problems": list(problems)[:5]} if problems else {})}
     req = urllib.request.Request(API, data=json.dumps(body).encode(), headers=headers, method="POST")
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):   # the key goes to api.usecodela.com and nowhere else

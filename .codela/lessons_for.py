@@ -2,6 +2,7 @@
 """Codela: what this repo learned in production about the files you're about to change.
 
     python3 .codela/lessons_for.py app/payments.py web/src/cart.ts
+    python3 .codela/lessons_for.py --fix <task id>
 
 Prints the lessons about those files and how that code behaves in production (requests, speed, errors, database
 calls), both from .codela/anchors.json, which Codela keeps up to date: no key, no sign-in, no network. Codela records
@@ -12,6 +13,10 @@ change a file. A Codela key made earlier still works (CODELA_KEY, or a Claude Co
 files without recorded numbers are also looked up live, and the key goes to api.usecodela.com and nowhere else. New keys
 aren't made any more: for live numbers, sign in to Codela's production_facts tool from Claude Code, Cursor or Codex on
 your computer (https://usecodela.com/docs/agent-tools).
+
+`--fix <id>` prints one open production problem's task (a fix task, or one to look into), as Codela has it now, with the
+repo's report token from anchors.json (it reads that repo's open problems only; no key); without Codela, the copy in
+.codela/fixes/<id>.md. Codela's reminder names the id when it tells the agent about a problem this copy doesn't have yet.
 Standard library only. Managed by Codela (usecodela.com): edits here are replaced on the next update.
 """
 import json
@@ -21,6 +26,7 @@ import subprocess
 import sys
 
 API = "https://api.usecodela.com/mcp"
+PROBLEMS_API = "https://api.usecodela.com/api/agent/open-problems"
 TIMEOUT = 20
 DOCS = "https://usecodela.com/docs/agent-tools"   # signing in to the production_facts tool from a local agent
 # Where live numbers come from now: new keys aren't made any more (Dec 2026), so never send an agent to set one up.
@@ -140,7 +146,47 @@ def tell_codela(ids, headers):
         pass
 
 
+def fix_task(task_id, root):
+    """One open production problem's task: from Codela (the repo's report token), else this copy's .codela/fixes/ file."""
+    if not re.fullmatch(r"[0-9a-f]{8}", task_id or ""):
+        return "Codela: a task id is 8 letters and digits, e.g. `python3 .codela/lessons_for.py --fix 1a2b3c4d`."
+    try:
+        with open(os.path.join(root, ".codela", "anchors.json"), encoding="utf-8") as f:
+            token = json.load(f).get("report") or ""
+    except Exception:
+        token = ""
+    why = ""
+    if isinstance(token, str) and token.startswith("cdc_"):
+        import urllib.request
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):   # the token goes to api.usecodela.com and nowhere else
+            def redirect_request(self, *a, **k):
+                return None
+        req = urllib.request.Request(f"{PROBLEMS_API}?id={task_id}", headers={
+            "X-Codela-Report": token, "Accept": "application/json", "User-Agent": "codela-lessons-for/1"})
+        try:
+            with urllib.request.build_opener(NoRedirect).open(req, timeout=TIMEOUT) as r:
+                problem = json.loads(r.read().decode() or "{}").get("problem") or {}
+            if isinstance(problem.get("text"), str) and problem["text"].strip():
+                return problem["text"].strip()
+        except Exception as e:
+            code = getattr(e, "code", None)
+            why = ("Codela says it isn't open any more (fixed, or production recovered)" if code == 404
+                   else "api.usecodela.com isn't reachable from here" if code is None else f"Codela answered {code}")
+    local = os.path.join(root, ".codela", "fixes", f"{task_id}.md")
+    if os.path.exists(local):
+        with open(local, encoding="utf-8") as f:
+            text = f.read()
+        if text.startswith("<!--") and "\n\n" in text:
+            text = text.split("\n\n", 1)[1]
+        return text.strip() + ("\n\n(From this copy of the repo: " + why + ".)" if why else "")
+    return f"Codela: no task {task_id} here" + (f" ({why})." if why else ".")
+
+
 def main(argv):
+    if argv[:1] == ["--fix"]:
+        print(fix_task(argv[1] if len(argv) > 1 else "", repo_root()))
+        return
     paths = [a for a in argv if not a.startswith("-")]
     if not paths:
         print(__doc__.strip().split("\n\n")[1].strip() if "\n\n" in __doc__ else "usage: lessons_for.py FILE...")
