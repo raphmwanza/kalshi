@@ -24,8 +24,10 @@ ones this copy of the repo doesn't have yet (a session already open, or a copy n
 time, anything odd: nothing is said.
 
 A file can have many lessons; the hook shows the few (SHOW_AT_ONCE) whose code words (`keys` in anchors.json) appear in
-what's being changed, then the most severe, and says how many more there are. A lesson that matches a later edit is
-still shown then, even if the file was read earlier. Each lesson is shown once per session. Nothing here changes your
+what's being changed, then the most severe, and says how many more there are. When the agent first reads a file, its
+other lessons follow in one short line each (LIST_AT_MOST in all), since a read has no change to match. A lesson that
+matches a later edit is still shown then in full, even if the file was read earlier. Each lesson is shown once per
+session. Nothing here changes your
 code or blocks more than one edit per file.
 A new file (or one no lesson is about) has no lessons of its own, yet new code often repeats a mistake made elsewhere:
 when the agent writes code there, the lessons about other files whose code words it uses (SHOW_RELATED at most) are
@@ -49,6 +51,11 @@ API = "https://api.usecodela.com/api/agent-events"
 REPORT = ""          # the repo's report token, read from anchors.json (counts lessons, reads its open problems)
 FACTS_AS_OF = ""     # the day the production facts' week ends ("Dec 9"), read from anchors.json
 SHOW_AT_ONCE = 3
+# When a file is first read, its other lessons are listed one short line each (at most LIST_AT_MOST lessons in all,
+# anchors.json's MAX_PER_FILE): a read has no change to match, so severity alone picked the SHOW_AT_ONCE, and a
+# low-severity lesson about exactly what the agent was about to do was never shown (eval round 36, Dec 2026).
+LIST_AT_MOST = 15
+SHORT_CHARS = 160    # a listed lesson's rule, cut at a word past this
 SHOW_RELATED = 2     # lessons about other files shown for new code that uses their code words
 BRIEF_AT_ONCE = 3       # lessons in the task-start briefing
 BRIEF_FACTS = 3         # production fact lines in it
@@ -595,6 +602,7 @@ def main():
     except Exception:
         state = {"files": [], "lessons": []}
     seen_files, seen = set(state.get("files") or []), set(state.get("lessons") or [])
+    listed_before = set(state.get("listed") or [])   # listed in one line on a read: shown in full when a change matches
     seen_facts = set(state.get("facts") or [])
     new_facts = [r for r in fact_rels if r not in seen_facts]   # each file's production facts once per session
     candidates = []
@@ -606,7 +614,8 @@ def main():
     relevant = [l for sc, _, l in scored if sc > 0 and l.get("id") not in seen]
     first_look = any(rel not in seen_files for rel in rels)
     if first_look:   # the first time this session: what matches the change, then the most severe
-        pick = (relevant + [l for _, _, l in scored if l not in relevant and l.get("id") not in seen])[:SHOW_AT_ONCE]
+        pick = (relevant + [l for _, _, l in scored if l not in relevant and l.get("id") not in seen
+                            and l.get("id") not in listed_before])[:SHOW_AT_ONCE]   # listed: a match brings it back
     else:            # seen before: only lessons that match this change and weren't shown yet
         pick = relevant[:SHOW_AT_ONCE]
     strong, quiet, spread_cache = {}, [], dict(state.get("spread") or {})
@@ -627,6 +636,14 @@ def main():
         if not strong:
             quiet = [r for r in rels if r not in noted and r not in seen_files]
             pick = [l for l in pick if score(l, text) > 0]
+    listed = []
+    if kind == "read" and first_look and pick:
+        # A read has no change to match, so the few above are just the most severe. The file's other lessons go in one
+        # line each: a lesson's code words are often what an agent repeating its mistake would NOT write (#269's "check
+        # repo_links"), so waiting for an edit to match them can miss it. Not marked seen: an edit that matches one
+        # later still shows it in full.
+        listed = [l for l in candidates[:shown_for] if l not in pick and l.get("id") not in seen
+                  and l.get("id") not in listed_before][:max(0, LIST_AT_MOST - len(pick))]
     shown_ids = {l.get("id") for l in pick}
     related = [l for l in related if l.get("id") not in seen and l.get("id") not in shown_ids][:SHOW_RELATED]
     if not pick and not related and not new_facts and not quiet:
@@ -636,9 +653,11 @@ def main():
     noted.update(quiet)
     seen.update(l.get("id") for l in pick + related)
     seen_facts.update(new_facts)
+    listed_before.update(l.get("id") for l in listed)
     with open(state_path, "w", encoding="utf-8") as f:
         json.dump({"files": sorted(seen_files), "lessons": sorted(i for i in seen if i),
-                   "facts": sorted(seen_facts), "noted": sorted(noted), "spread": spread_cache}, f)
+                   "listed": sorted(i for i in listed_before if i), "facts": sorted(seen_facts),
+                   "noted": sorted(noted), "spread": spread_cache}, f)
     if quiet and not pick and not related and not new_facts:   # lessons about the file, none about this change
         n = sum(len(by_file.get(r) or []) for r in quiet)
         how = (f"python3 .codela/lessons_for.py {' '.join(quiet)}" if os.path.exists(os.path.join(root, ".codela",
@@ -674,12 +693,21 @@ def main():
     for i, l in enumerate(pick, 1):
         lines.append(f"{i}. [{l.get('severity', '')}] {l.get('summary', '')} → {l.get('file', '')}")
         lines += elsewhere_line(l)
-    more = [l for l in candidates[:shown_for] if l.get("id") not in seen]
+    if listed:
+        lines.append(f"Also about {'these files' if len(rels) > 1 else 'this file'}, one line each (check your change "
+                     "against them too; the lesson's file has the details):")
+        lines += [f"- [{l.get('severity', '')}] {short(l.get('summary', ''))} → {l.get('file', '')}"
+                  for l in listed]
+    more = [l for l in candidates[:shown_for] if l.get("id") not in seen and l.get("id") not in listed_before]
     if more:
         how = (f"python3 .codela/lessons_for.py {' '.join(rels)}" if os.path.exists(os.path.join(root, ".codela",
                "lessons_for.py")) else ".codela/lessons.md")
-        lines.append(f"({len(more)} more lesson{'s' if len(more) != 1 else ''} about {'these files' if len(rels) > 1 else 'this file'}"
-                     f" don't match this change; `{how}` lists them all.)")
+        about = "these files" if len(rels) > 1 else "this file"
+        if listed:
+            lines.append(f"({len(more)} more lesson{'s' if len(more) != 1 else ''} about {about}; `{how}` lists them all.)")
+        else:
+            lines.append(f"({len(more)} more lesson{'s' if len(more) != 1 else ''} about {about} "
+                         f"{'don' if len(more) != 1 else 'doesn'}'t match this change; `{how}` lists them all.)")
     text_out = "\n".join(lines)
     if related:   # the team's "*" rules matched too (pick): add the lessons about other files after them
         text_out += "\n" + related_text(related, written)
@@ -694,8 +722,17 @@ def main():
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text_out}}
     sys.stdout.write(json.dumps(out))
     sys.stdout.flush()
-    tell_codela([l.get("id") for l in pick + related if l.get("id")],
+    tell_codela([l.get("id") for l in pick + related + listed if l.get("id")],
                 "paused" if kind == "write" and strong and first_look else "read", new_facts)
+
+
+def short(text):
+    """A lesson's rule for a one-line listing: whole up to SHORT_CHARS, else cut at the next word."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= SHORT_CHARS:
+        return text
+    cut = text.find(" ", SHORT_CHARS)
+    return text if cut == -1 else text[:cut].rstrip(",;:") + "…"
 
 
 def elsewhere_line(l):
