@@ -33,3 +33,6 @@ BOT_INTERVAL can be 30 seconds or less. Reading the portfolio from the exchange 
 - Read slow-changing account state (positions, resting orders, balance, daily win rate) from the cache. Refresh it at startup, after an order, and on the KALSHI_SYNC_SECONDS timer, never every BOT_INTERVAL.
 - When a position is open, limit per-cycle polling to that market's bid.
 - Keep calls going through the KalshiCallCounter-wrapped client. Use its recorded calls to confirm that an idle cycle makes none.
+
+## Check before you finish
+Answer from your diff; if the answer is no, fix it first: Does every new Kalshi call in this diff run only after a score is actionable or a tennis position or resting order is open, reading cached state otherwise? (idle cycle with no position → no calls)

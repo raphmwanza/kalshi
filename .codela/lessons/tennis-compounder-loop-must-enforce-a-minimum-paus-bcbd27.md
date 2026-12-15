@@ -29,3 +29,6 @@ The worker runs under Railway with restartPolicyType ALWAYS and can be set to ve
 - Route every inter-cycle wait through the shared loop_pace pause instead of calling asyncio.sleep(interval) directly
 - Have cycle functions report `needs_backoff` when they hit a Kalshi 429 or SofaScore 403/block, and treat raised exceptions the same way
 - Keep the 1s floor even when the configured interval is 0 or fractional, and reset the failure count only after a clean cycle
+
+## Check before you finish
+Answer from your diff; if the answer is no, fix it first: Does every inter-cycle wait in the looping strategy go through the shared loop_pace pause with a failure counter, rather than a direct fixed sleep of interval?

@@ -22,6 +22,15 @@ report token and a short timeout (LIVE_TIMEOUT), for the repo's open production 
 ones this copy of the repo doesn't have yet (a session already open, or a copy not pulled): once per session each, and
 `python3 .codela/lessons_for.py --fix <id>` prints the task when the person wants it fixed. No network, no answer in
 time, anything odd: nothing is said.
+The briefing comes before any file is opened, so at the agent's first code write after it the briefed lessons come back
+in one line each (as context, never a pause; each once per session, none already shown in full at a read or an edit).
+
+When the agent is about to finish (Stop, Claude Code and Codex), seeing a lesson isn't checking a change against it: if
+it changed production code in this session, the lessons it was shown, listed or briefed that are about a changed file
+(or were briefed) and have a check question (`check` in anchors.json) are put to it once, at most STOP_AT_ONCE, most
+severe first: answer each from your diff, fix what's a no. Once per session; never while it's already finishing
+because of a Stop hook (stop_hook_active), never for tests or docs only. It decides from this session's state and git
+alone (no network); like every showing, the lesson ids asked about are then counted.
 
 A file can have many lessons; the hook shows the few (SHOW_AT_ONCE) whose code words (`keys` in anchors.json) appear in
 what's being changed, then the most severe, and says how many more there are. When the agent first reads a file, its
@@ -59,6 +68,7 @@ SHORT_CHARS = 160    # a listed lesson's rule, cut at a word past this
 SHOW_RELATED = 2     # lessons about other files shown for new code that uses their code words
 BRIEF_AT_ONCE = 3       # lessons in the task-start briefing
 BRIEF_FACTS = 3         # production fact lines in it
+STOP_AT_ONCE = 3        # lessons' check questions put to the agent before it finishes
 LIVE_API = "https://api.usecodela.com/api/agent/open-problems"
 LIVE_EVERY_S = 300      # ask Codela for open production problems at most this often per session
 LIVE_TIMEOUT = 1.5      # …and never wait longer than this for it (the person is waiting for their reply)
@@ -106,6 +116,11 @@ WRITE_TOOL = re.compile(r"\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\b(cp
 LEADING_CD = re.compile(r"""^\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)""")
 # The files a Codex patch touches: "*** Update File: path", "*** Add File: …", "*** Delete File: …", "*** Move to: …".
 PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$", re.M)
+# Source code, for the briefing's recall at the first code write (`code_written`): not config, data or text.
+_EXT = r"py|pyi|ipynb|ts|tsx|js|jsx|mjs|cjs|vue|svelte|go|rb|java|kt|kts|scala|rs|php|cs|swift|c|h|cc|cpp|hpp|m|mm|ex|exs|" \
+       r"erl|clj|dart|lua|sql"
+CODE_EXT = re.compile(rf"\.(?:{_EXT})$", re.I)
+CODE_PATH = re.compile(rf"(?<![\w./~-])((?:\.{{0,2}}/)?[\w./-]*\w\.(?:{_EXT}))(?![\w.-])", re.I)
 
 
 def repo_root(data):
@@ -369,13 +384,207 @@ def brief(data, root, anchors, live=None, told=None):
         out += lines_facts
     if recent_line:
         out.append(recent_line)
+    order = [i for i in state.get("order") or [] if isinstance(i, str)]
     with open(state_path, "w", encoding="utf-8") as f:
         json.dump({"lessons": sorted(seen | {l.get("id") for l in pick if l.get("id")}),
-                   "facts": sorted(seen_facts), "recent": bool(state.get("recent") or recent_line)}, f)
+                   "facts": sorted(seen_facts), "recent": bool(state.get("recent") or recent_line),
+                   # briefed in this order, and which were recalled at a first code write (recall)
+                   "order": order + [l["id"] for l in pick if l.get("id") and l["id"] not in order],
+                   "recalled": [i for i in state.get("recalled") or [] if isinstance(i, str)]}, f)
     sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
                                                         "additionalContext": "\n".join(out)}}))
     sys.stdout.flush()
     tell_codela([l.get("id") for l in pick if l.get("id")], "brief", sorted(set(fact_files)), told)
+
+
+def recall(session, roots, anchors, wrote_code, shown_now):
+    """(context text, lesson ids): at the first code write after a briefing, the briefed lessons again, one line each.
+    The briefing comes before any file is opened, and by the time the agent writes code it has forgotten it: in eval
+    round 36 (#417) the briefing listed "page calls: the median of the newest requests, never a mean; never the fire
+    drill's page" second, the agent then wrote a new file with a mean and the drill page, twice, and no reminder in
+    between brought it back (its code words weren't in the new code). Each briefed lesson is recalled once per session,
+    never one already shown in full at a read or an edit; one that a later change matches still comes up in full then."""
+    if not wrote_code:
+        return "", []
+    for root in roots:
+        path = os.path.join(tempfile.gettempdir(),
+                            "codela-brief-" + hashlib.sha1(f"{session}:{root}".encode()).hexdigest())
+        try:
+            with open(path, encoding="utf-8") as f:
+                state = json.load(f)
+        except Exception:
+            continue
+        done = set(state.get("recalled") or [])
+        try:   # shown in full by a read or an edit in this copy of the repo
+            with open(os.path.join(tempfile.gettempdir(), "codela-" + hashlib.sha1(
+                    f"{session}:{roots[0]}".encode()).hexdigest()), encoding="utf-8") as f:
+                done |= set(json.load(f).get("lessons") or [])
+        except Exception:
+            pass
+        order = [i for i in state.get("order") or [] if isinstance(i, str)]
+        due = [i for i in order if i not in done and i not in shown_now]
+        if not due:
+            return "", []
+        state["recalled"] = sorted(set(state.get("recalled") or []) | set(due))   # once, also those past the cap
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        by_id = {l["id"]: l for ls in (anchors.get("files") or {}).values() for l in ls
+                 if isinstance(l, dict) and l.get("id")}
+        pick = [by_id[i] for i in due[-BRIEF_AT_ONCE:] if i in by_id]   # the newest briefing's
+        if not pick:
+            return "", []
+        return "\n".join(["Codela: before you write this, remember from the start of this task (check your change "
+                          "against them; the lesson's file has the details):"] +
+                         [f"- [{l.get('severity', '')}] {short(l.get('summary', ''))} → {l.get('file', '')}"
+                          for l in pick]), [l["id"] for l in pick]
+    return "", []
+
+
+def done_path(session):
+    return os.path.join(tempfile.gettempdir(), "codela-done-" + hashlib.sha1(session.encode()).hexdigest())
+
+
+def read_state(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+        return state if isinstance(state, dict) else {}
+    except Exception:
+        return {}
+
+
+def note_done(session, root=None, written=(), related=()):
+    """What this session did, for the check before it finishes (`finish`): when it started (`since`), the production code
+    files it wrote in each copy of the repo (`written`), and the lessons about other files shown because code it wrote
+    uses what they're about (`related`). Written only when something is new."""
+    path = done_path(session)
+    state = read_state(path)
+    changed = False
+    if not isinstance(state.get("since"), (int, float)):
+        state["since"], changed = time.time(), True
+    if written and root:
+        have = state.setdefault("written", {}).setdefault(root, [])
+        for rel in written:
+            if rel not in have:
+                have.append(rel)
+                changed = True
+    for i in related:
+        if i not in (state.get("related") or []):
+            state["related"] = list(state.get("related") or []) + [i]
+            changed = True
+    if changed:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+
+
+def git_changed(root, since):
+    """Code files changed in this copy of the repo since the session started, by git: changed against the last commit
+    (staged or not) and new untracked files, modified after `since` (a change the person left before the session isn't
+    the agent's). A fallback for writes the hook didn't see; no git: none."""
+    if not isinstance(since, (int, float)):
+        return []
+    out = []
+    for args in (["diff", "--name-only", "--relative", "HEAD"], ["ls-files", "--others", "--exclude-standard"]):
+        try:
+            r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=3)
+        except Exception:
+            continue
+        out += [x.strip() for x in r.stdout.splitlines()[:2000] if x.strip()] if r.returncode == 0 else []
+    keep = []
+    for rel in out:
+        if rel in keep or not CODE_EXT.search(rel) or NOT_CODE.search(rel):
+            continue
+        try:
+            if os.path.getmtime(os.path.join(root, rel)) >= since - 1:
+                keep.append(rel)
+        except OSError:
+            pass   # deleted: nothing to check in it
+    return keep
+
+
+def finish(data):
+    """Stop: before the agent finishes, put to it once the check questions of the lessons it saw in this session that
+    are about the production code it changed (or were in the task-start briefing), at most STOP_AT_ONCE, most severe
+    first. In eval round 36 (#417) the agent was briefed on "page calls: the median of the newest requests, never a
+    mean; never the fire drill's page", reminded at its first code write, and still wrote a mean and listed the drill's
+    page, twice: seeing a lesson isn't checking a change against it. The stop is blocked once with the questions; a
+    Stop that comes from that (stop_hook_active) or a later one in the session finishes as asked."""
+    global REPORT
+    if data.get("stop_hook_active"):
+        return
+    session = str(data.get("session_id") or "")
+    path = done_path(session)
+    state = read_state(path)
+    asked = set(state.get("asked") or [])
+    written = state.get("written") if isinstance(state.get("written"), dict) else {}
+    related = set(state.get("related") or [])
+    project = repo_root(data)
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    found, report = {}, ""
+    roots = list(dict.fromkeys([project] + [r for r in written if isinstance(r, str)]))
+    seen, brief_ids = set(), set()   # shown or listed at a read or an edit, and briefed, in any copy of the repo
+    for root in roots:               # (the briefing is kept under the project, an edit under the copy it was in)
+        key = hashlib.sha1(f"{session}:{root}".encode()).hexdigest()
+        edit = read_state(os.path.join(tempfile.gettempdir(), "codela-" + key))
+        briefed = read_state(os.path.join(tempfile.gettempdir(), "codela-brief-" + key))
+        seen |= set(edit.get("lessons") or []) | set(edit.get("listed") or [])
+        brief_ids |= set(briefed.get("order") or []) | set(briefed.get("lessons") or [])
+    if not (seen | brief_ids) - asked:
+        return                       # nothing (new) was shown in this session: nothing to ask, no git to run
+    for root in roots:
+        anchors = read_state(os.path.join(root, ".codela", "anchors.json"))
+        files = anchors.get("files") if isinstance(anchors.get("files"), dict) else {}
+        if not any(isinstance(l, dict) and l.get("check") for ls in files.values() if isinstance(ls, list) for l in ls):
+            continue                 # no lesson here has a check question yet
+        changed = {r for r in (written.get(root) or []) + git_changed(root, state.get("since"))
+                   if isinstance(r, str) and CODE_EXT.search(r) and not NOT_CODE.search(r)}
+        if not changed:
+            continue
+        about = {}   # lesson id -> (lesson, is it about a changed file)
+        for rel, ls in files.items():
+            if rel == "*" or not isinstance(ls, list):
+                continue
+            hit = any(c == rel or (rel.endswith("/") and c.startswith(rel)) for c in changed)
+            for l in ls:
+                if isinstance(l, dict) and l.get("id") and not l.get("imported"):
+                    prev = about.get(l["id"])
+                    about[l["id"]] = (l, hit or bool(prev and prev[1]))
+        for lid, (l, hit) in about.items():
+            q = l.get("check")
+            if not isinstance(q, str) or not q.strip() or lid in asked or lid in found:
+                continue
+            if lid in brief_ids or (lid in seen and (hit or lid in related)):
+                found[lid] = (order.get(l.get("severity"), 4), len(found), l)
+                if not report and isinstance(anchors.get("report"), str):
+                    report = anchors["report"]
+    if not found:
+        return
+    pick = [l for *_, l in sorted(found.values(), key=lambda x: x[:2])][:STOP_AT_ONCE]
+    state["asked"] = sorted(asked | set(found))   # once each, also those past the cap: the agent finishes next time
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    lines = ["Codela: before you finish, check your change against these lessons from this repo's production history. "
+             "Answer each from your diff; if any answer is no, fix it first (one that isn't about your change: say so "
+             "in a line and finish):"]
+    lines += [f"{i}. {' '.join(l['check'].split())[:300]} → {l.get('file', '')}" for i, l in enumerate(pick, 1)]
+    sys.stdout.write(json.dumps({"decision": "block", "reason": "\n".join(lines)}))
+    sys.stdout.flush()
+    REPORT = report
+    tell_codela([l["id"] for l in pick], "check")
+
+
+def code_written(tool, patch, command, written, root, cwd):
+    """The production code files this tool call writes: an edit's or patch's files, or the code files a shell command
+    writes (a redirection, a writing tool or a script in the part that names it, `writes_to`). Never tests, docs or the
+    agents' and Codela's own files (NOT_CODE)."""
+    if tool in TOOLS_EDIT or patch:
+        rels = written
+    elif tool == "Bash" and WRITES.search(command):
+        rels = [r for r in {relative(p, root, cwd) for p in CODE_PATH.findall(command)} if r
+                and writes_to(command, r, root, cwd)]
+    else:
+        return []
+    return [r for r in rels if r and CODE_EXT.search(r) and not NOT_CODE.search(r)]
 
 
 def within(fn, seconds):
@@ -515,7 +724,15 @@ def main():
     global REPORT, FACTS_AS_OF
     started = time.time()
     data = json.load(sys.stdin)
-    if (data.get("hook_event_name") or "") == "UserPromptSubmit":
+    event = data.get("hook_event_name") or ""
+    if event == "Stop":
+        finish(data)
+        return
+    if event == "UserPromptSubmit":
+        try:
+            note_done(str(data.get("session_id") or ""))   # the session's start, for the check before it finishes
+        except Exception:
+            pass
         root = repo_root(data)
         with open(os.path.join(root, ".codela", "anchors.json"), encoding="utf-8") as f:
             anchors = json.load(f)
@@ -593,8 +810,16 @@ def main():
     # file got nothing, and new code repeated known mistakes (memory-engine evaluation, Dec 2026: writing
     # app/deploy_bursts.py and app/github_redeliver.py showed no lesson).
     related = elsewhere(files, text, written) if written and not rels else []
+    wrote_code = code_written(tool, patch, command, written, root, cwd)
+    try:   # what this session changed, for the check before it finishes (finish)
+        note_done(session, root, wrote_code)
+    except Exception:
+        pass
+
+    def recalled(shown_now=()):   # the briefing's lessons at the first code write after it (context, never a pause)
+        return recall(session, list(dict.fromkeys([root, project])), anchors, wrote_code, set(shown_now))
     if not rels and not wide and not fact_rels and not related:
-        return
+        return say("", [], "read", [], recalled())
     state_path = os.path.join(tempfile.gettempdir(), "codela-" + hashlib.sha1(f"{session}:{root}".encode()).hexdigest())
     try:
         with open(state_path, encoding="utf-8") as f:
@@ -647,7 +872,7 @@ def main():
     shown_ids = {l.get("id") for l in pick}
     related = [l for l in related if l.get("id") not in seen and l.get("id") not in shown_ids][:SHOW_RELATED]
     if not pick and not related and not new_facts and not quiet:
-        return
+        return say("", [], "read", [], recalled())
     if pick:
         seen_files.update(rels)
     noted.update(quiet)
@@ -658,30 +883,26 @@ def main():
         json.dump({"files": sorted(seen_files), "lessons": sorted(i for i in seen if i),
                    "listed": sorted(i for i in listed_before if i), "facts": sorted(seen_facts),
                    "noted": sorted(noted), "spread": spread_cache}, f)
+    if related:   # lessons about other files, shown because the code written uses what they're about
+        try:
+            note_done(session, related=[l.get("id") for l in related if l.get("id")])
+        except Exception:
+            pass
     if quiet and not pick and not related and not new_facts:   # lessons about the file, none about this change
         n = sum(len(by_file.get(r) or []) for r in quiet)
         how = (f"python3 .codela/lessons_for.py {' '.join(quiet)}" if os.path.exists(os.path.join(root, ".codela",
                "lessons_for.py")) else ".codela/lessons.md")
-        sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext":
-            f"Codela: {n} production lesson{'s are' if n != 1 else ' is'} about {', '.join(quiet)}; none is about what "
-            f"this change touches. `{how}` lists them if your change goes further."}}))
-        sys.stdout.flush()
-        return
+        return say(f"Codela: {n} production lesson{'s are' if n != 1 else ' is'} about {', '.join(quiet)}; none is "
+                   f"about what this change touches. `{how}` lists them if your change goes further.", [], "read", [],
+                   recalled())
     if related and not pick:   # new code using what lessons about other files are about: context, never a pause
         text_out = related_text(related, written)
         if new_facts:
             text_out += "\n" + facts_text(new_facts, facts)
-        sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
-                                                            "additionalContext": text_out}}))
-        sys.stdout.flush()
-        tell_codela([l.get("id") for l in related if l.get("id")], "read", new_facts)
-        return
+        return say(text_out, [l.get("id") for l in related if l.get("id")], "read", new_facts,
+                   recalled(l.get("id") for l in related))
     if not pick:   # only production facts: context, never a pause
-        out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": facts_text(new_facts, facts)}}
-        sys.stdout.write(json.dumps(out))
-        sys.stdout.flush()
-        tell_codela([], "read", new_facts)
-        return
+        return say(facts_text(new_facts, facts), [], "read", new_facts, recalled())
     where = f" about {', '.join(rels)}" if rels else ""
     first = " (the ones that match this change first)" if relevant and rels else ""
     if any(l.get("imported") for l in pick):   # the team's own rules are in it: never call them production lessons
@@ -713,6 +934,9 @@ def main():
         text_out += "\n" + related_text(related, written)
     if new_facts:
         text_out += "\n" + facts_text(new_facts, facts)
+    back, back_ids = recalled(l.get("id") for l in pick + related)
+    if back:
+        text_out += "\n" + back
     if kind == "write" and strong and first_look:   # the change does what a lesson is about and the file wasn't read
         # first: pause once so the agent checks it
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -722,8 +946,26 @@ def main():
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text_out}}
     sys.stdout.write(json.dumps(out))
     sys.stdout.flush()
-    tell_codela([l.get("id") for l in pick + related + listed if l.get("id")],
-                "paused" if kind == "write" and strong and first_look else "read", new_facts)
+    try:
+        tell_codela([l.get("id") for l in pick + related + listed if l.get("id")],
+                    "paused" if kind == "write" and strong and first_look else "read", new_facts)
+    finally:
+        tell_codela(back_ids, "recall")
+
+
+def say(text, ids, how, facts, back):
+    """Write a context-only answer (never a pause), with the briefing's recall (`back`: text, ids) after it, and tell
+    Codela what was shown. Nothing to say: nothing is written."""
+    back_text, back_ids = back
+    text = "\n".join(t for t in (text, back_text) if t)
+    if not text:
+        return
+    sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}))
+    sys.stdout.flush()
+    try:
+        tell_codela(ids, how, facts)
+    finally:
+        tell_codela(back_ids, "recall")
 
 
 def short(text):
