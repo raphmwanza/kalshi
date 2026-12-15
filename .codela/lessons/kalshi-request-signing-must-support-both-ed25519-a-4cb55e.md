@@ -31,3 +31,6 @@ An account whose key is Ed25519, the default Kalshi hands out, cannot sign reque
 - Build the signed message as timestamp + uppercase method + path, with any query string removed.
 - Raise a clear error for unsupported key types instead of failing obscurely. Surface the error text in the account test result without exposing the private key.
 - When testing signing changes, cover both an Ed25519 key and an RSA key.
+
+## Check before you finish
+Answer from your diff; if the answer is no, fix it first: Does the signer branch on the loaded private key type, using Ed25519 for Ed25519 keys and RSA-PSS SHA-256 for RSA keys, rather than assuming RSA?

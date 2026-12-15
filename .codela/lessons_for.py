@@ -2,6 +2,7 @@
 """Codela: what this repo learned in production about the files you're about to change.
 
     python3 .codela/lessons_for.py app/payments.py web/src/cart.ts
+    python3 .codela/lessons_for.py --diff
     python3 .codela/lessons_for.py --fix <task id>
 
 Prints the lessons about those files and how that code behaves in production (requests, speed, errors, database
@@ -13,6 +14,9 @@ change a file. A Codela key made earlier still works (CODELA_KEY, or a Claude Co
 files without recorded numbers are also looked up live, and the key goes to api.usecodela.com and nowhere else. New keys
 aren't made any more: for live numbers, sign in to Codela's production_facts tool from Claude Code, Cursor or Codex on
 your computer (https://usecodela.com/docs/agent-tools).
+
+`--diff`, before you finish: the lessons about the code files you changed (git: changed against the last commit, staged
+or not, and new untracked files), and each one's check question to answer from your diff; fix what's a no.
 
 `--fix <id>` prints one open production problem's task (a fix task, or one to look into), as Codela has it now, with the
 repo's report token from anchors.json (it reads that repo's open problems only; no key); without Codela, the copy in
@@ -32,6 +36,11 @@ DOCS = "https://usecodela.com/docs/agent-tools"   # signing in to the production
 # Where live numbers come from now: new keys aren't made any more (Dec 2026), so never send an agent to set one up.
 LIVE = ("For live numbers on any file, sign in to Codela's production_facts tool from Claude Code, Cursor or Codex on "
         f"your computer ({DOCS}); cloud sessions can't sign in.")
+# Production code, for --diff: not tests, docs, or the agents' and Codela's own files (as in before_edit.py).
+CODE_EXT = re.compile(r"\.(?:py|pyi|ipynb|ts|tsx|js|jsx|mjs|cjs|vue|svelte|go|rb|java|kt|kts|scala|rs|php|cs|swift|c|h|cc|"
+                      r"cpp|hpp|m|mm|ex|exs|erl|clj|dart|lua|sql)$", re.I)
+NOT_CODE = re.compile(r"(?:^|/)(?:\.codela|\.claude|\.codex|\.agents|\.cursor|\.github|docs?|tests?|__tests__|spec)/"
+                      r"|(?:^|/)test_[^/]*$|_test\.[a-z]+$|\.(?:test|spec)\.[a-z]+$|\.(?:md|mdx|rst)$", re.I)
 
 
 def repo_root():
@@ -127,14 +136,14 @@ def facts_text(rels, repo, headers):
     return text
 
 
-def tell_codela(ids, headers):
+def tell_codela(ids, headers, how="read"):
     """Count the lessons shown on the dashboard (lesson ids only), like the before-edit hook does."""
     if not ids or headers is None:
         return
     try:
         import urllib.request
         req = urllib.request.Request(API.replace("/mcp", "/api/agent-events"), method="POST",
-                                     data=json.dumps({"lesson_ids": ids[:5], "how": "read"}).encode(),
+                                     data=json.dumps({"lesson_ids": ids[:5], "how": how}).encode(),
                                      headers={"Content-Type": "application/json", "User-Agent": "codela-lessons-for/1",
                                               **headers})
 
@@ -183,9 +192,61 @@ def fix_task(task_id, root):
     return f"Codela: no task {task_id} here" + (f" ({why})." if why else ".")
 
 
+def changed_code(root):
+    """The code files changed in this copy of the repo: against the last commit (staged or not) and new untracked ones."""
+    out = []
+    for args in (["diff", "--name-only", "--relative", "HEAD"], ["ls-files", "--others", "--exclude-standard"]):
+        try:
+            r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=10)
+        except Exception:
+            continue
+        if r.returncode == 0:
+            out += [x.strip() for x in r.stdout.splitlines()[:2000] if x.strip()]
+    return [r for i, r in enumerate(out) if r not in out[:i] and CODE_EXT.search(r) and not NOT_CODE.search(r)
+            and os.path.exists(os.path.join(root, r))]
+
+
+def diff_check(root, files):
+    """--diff: (text, lesson ids, ids whose check question was printed) for the code files changed here."""
+    rels = changed_code(root)
+    if not rels:
+        return ("Codela: no changed code files here (git: changes against the last commit and new untracked files; "
+                "tests and docs left out)."), [], []
+    text, ids = lessons_text(rels, files)
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    asks, seen = [], set()
+    for rel in rels:
+        for k, ls in files.items():
+            if k == rel or (k.endswith("/") and rel.startswith(k)):
+                for l in ls if isinstance(ls, list) else []:
+                    if isinstance(l, dict) and isinstance(l.get("check"), str) and l["check"].strip() \
+                            and l.get("id") not in seen:
+                        seen.add(l.get("id"))
+                        asks.append(l)
+    asks.sort(key=lambda l: order.get(l.get("severity"), 4))
+    if asks:
+        text += ("\n\nBefore you finish, answer each from your diff; if any answer is no, fix it first (one that isn't "
+                 "about your change: say so):\n" + "\n".join(f"{i}. {' '.join(l['check'].split())} → {l.get('file', '')}"
+                                                         for i, l in enumerate(asks, 1)))
+    return f"Changed code files: {', '.join(rels)}\n\n" + text, ids, [l["id"] for l in asks if l.get("id")]
+
+
 def main(argv):
     if argv[:1] == ["--fix"]:
         print(fix_task(argv[1] if len(argv) > 1 else "", repo_root()))
+        return
+    if argv[:1] == ["--diff"]:
+        root = repo_root()
+        try:
+            with open(os.path.join(root, ".codela", "anchors.json"), encoding="utf-8") as f:
+                files = json.load(f).get("files") or {}
+        except Exception:
+            files = {}
+        text, ids, asked = diff_check(root, files)
+        print(text)
+        headers = key_header()
+        tell_codela(asked, headers, "check")
+        tell_codela([i for i in ids if i not in asked], headers)
         return
     paths = [a for a in argv if not a.startswith("-")]
     if not paths:

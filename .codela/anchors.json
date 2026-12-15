@@ -25,7 +25,8 @@
      "kalshi client",
      "sofascore client",
      "loop pace"
-    ]
+    ],
+    "check": "Does every inter-cycle wait in the looping strategy go through the shared loop_pace pause with a failure counter, rather than a direct fixed sleep of interval?"
    }
   ],
   "src/clients/accounts.py": [
@@ -47,7 +48,8 @@
      "account test",
      "request signer",
      "key upload"
-    ]
+    ],
+    "check": "Does the signer branch on the loaded private key type, using Ed25519 for Ed25519 keys and RSA-PSS SHA-256 for RSA keys, rather than assuming RSA?"
    }
   ],
   "src/clients/kalshi_client.py": [
@@ -69,7 +71,8 @@
      "account test",
      "request signer",
      "key upload"
-    ]
+    ],
+    "check": "Does the signer branch on the loaded private key type, using Ed25519 for Ed25519 keys and RSA-PSS SHA-256 for RSA keys, rather than assuming RSA?"
    }
   ],
   "src/clients/kalshi_ws.py": [
@@ -91,7 +94,8 @@
      "account test",
      "request signer",
      "key upload"
-    ]
+    ],
+    "check": "Does the signer branch on the loaded private key type, using Ed25519 for Ed25519 keys and RSA-PSS SHA-256 for RSA keys, rather than assuming RSA?"
    }
   ],
   "src/journal/session.py": [
@@ -140,7 +144,63 @@
     ]
    }
   ],
+  "src/strategies/tennis_runner.py": [
+   {
+    "id": "3c27bcae-ecde-4849-88db-45ac4f948f28",
+    "severity": "medium",
+    "summary": "Tennis runner keeps one strategy/client per account in a process-level cache; rebuilding them each loop cycle wipes the position cache and sync timer.",
+    "file": ".codela/lessons/per-account-kalshi-strategy-and-client-must-persis-1edb13.md",
+    "keys": [
+     "dry_run",
+     "TennisSet3Strategy",
+     "finally",
+     "api_key",
+     "private_key",
+     "private_key_path",
+     "_close_strategy",
+     "_drop_retired_sessions",
+     "_matches_need_kalshi",
+     "_sync_due",
+     "_has_cached_tennis_exposure",
+     "reset_account_sessions"
+    ],
+    "topics": [
+     "tennis bot loop",
+     "kalshi sessions",
+     "account keys",
+     "position sync"
+    ],
+    "check": "Does this change reuse cached per-account clients and strategies across cycles instead of rebuilding them each loop, with no state wiped on idle cycles?"
+   }
+  ],
   "src/strategies/tennis_set3.py": [
+   {
+    "id": "3c27bcae-ecde-4849-88db-45ac4f948f28",
+    "severity": "medium",
+    "summary": "Tennis runner keeps one strategy/client per account in a process-level cache; rebuilding them each loop cycle wipes the position cache and sync timer.",
+    "file": ".codela/lessons/per-account-kalshi-strategy-and-client-must-persis-1edb13.md",
+    "keys": [
+     "dry_run",
+     "TennisSet3Strategy",
+     "finally",
+     "api_key",
+     "private_key",
+     "private_key_path",
+     "_close_strategy",
+     "_drop_retired_sessions",
+     "_matches_need_kalshi",
+     "_sync_due",
+     "_has_cached_tennis_exposure",
+     "reset_account_sessions"
+    ],
+    "topics": [
+     "tennis bot loop",
+     "kalshi sessions",
+     "account keys",
+     "position sync"
+    ],
+    "check": "Does this change reuse cached per-account clients and strategies across cycles instead of rebuilding them each loop, with no state wiped on idle cycles?"
+   },
    {
     "id": "4b6147d1-78b7-4fb9-a467-3c43f7cc61fc",
     "severity": "medium",
@@ -158,7 +218,8 @@
      "tennis set3",
      "call counter",
      "bot interval"
-    ]
+    ],
+    "check": "Does every new Kalshi call in this diff run only after a score is actionable or a tennis position or resting order is open, reading cached state otherwise? (idle cycle with no position → no calls)"
    }
   ],
   "src/utils/loop_pace.py": [
@@ -185,7 +246,8 @@
      "kalshi client",
      "sofascore client",
      "loop pace"
-    ]
+    ],
+    "check": "Does every inter-cycle wait in the looping strategy go through the shared loop_pace pause with a failure counter, rather than a direct fixed sleep of interval?"
    }
   ]
  },

@@ -14,6 +14,8 @@ python3 .codela/lessons_for.py path/to/file.py [more files]
 
 - Follow every lesson it prints. Open the lesson's file (`.codela/lessons/…`) for the evidence and ways to fix it.
 - If it prints production numbers, keep busy and slow paths fast: no new network calls or heavy queries on them.
+- Before you finish, run `python3 .codela/lessons_for.py --diff` and answer each question it prints from your diff;
+  if an answer is no, fix that first.
 - If a lesson changed your code, add a line `Codela: <lesson file name>` to the pull request description.
 
 Managed by Codela: edits here are replaced on the next update. Delete this folder and Codela won't add it again.
