@@ -29,3 +29,6 @@ A header change that looks like it only tightens privacy stopped real browsers f
 - Keep `Referrer-Policy: same-origin` (not `no-referrer`) on dashboard responses, so same-origin form POSTs still carry a real Origin.
 - If the Origin check must handle a literal `null`, accept it only when Sec-Fetch-Site is `same-origin` or missing, and keep rejecting `cross-site`/`same-site`.
 - Never loosen the Origin check without keeping the CSRF token and SameSite=Strict cookie requirements. Test the `null` origin with each Sec-Fetch-Site value and without a CSRF token.
+
+## Check before you finish
+Answer from your diff; if the answer is no, fix it first: Does this change keep Referrer-Policy at same-origin rather than no-referrer, and accept a literal null Origin only when Sec-Fetch-Site is same-origin or absent? (Origin null with Sec-Fetch-Site cross-site → rejected)

@@ -118,7 +118,8 @@
      "origin check",
      "security headers",
      "session cookie"
-    ]
+    ],
+    "check": "Does this change keep Referrer-Policy at same-origin rather than no-referrer, and accept a literal null Origin only when Sec-Fetch-Site is same-origin or absent? (Origin null with Sec-Fetch-Site cross-site → rejected)"
    }
   ],
   "src/journal/web.py": [
@@ -141,7 +142,8 @@
      "origin check",
      "security headers",
      "session cookie"
-    ]
+    ],
+    "check": "Does this change keep Referrer-Policy at same-origin rather than no-referrer, and accept a literal null Origin only when Sec-Fetch-Site is same-origin or absent? (Origin null with Sec-Fetch-Site cross-site → rejected)"
    }
   ],
   "src/strategies/tennis_runner.py": [
