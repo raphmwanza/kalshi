@@ -5,7 +5,7 @@ Each line is a rule learned from a real production incident in this repo. Follow
 
 If a lesson changed what you wrote, add a line to the pull request description naming its file, e.g. `Codela: kalshi-request-signing-must-support-both-ed25519-a-4cb55e`, so the team can see which lessons are working. Only for lessons that changed your code.
 
-Before you change a file, run `python3 .codela/lessons_for.py <the files>`: it shows the lessons about those files and, when Codela has measured it, how that code behaves in production (no key needed). Before you finish, `python3 .codela/lessons_for.py --diff` checks your change against them.
+Before you change a file, run `python3 .codela/lessons_for.py <the files>`: it shows the lessons about those files and, when Codela has measured it, how that code behaves in production (no key needed). Before you finish, a required last step even after you commit: run `python3 .codela/lessons_for.py --diff` and answer each question it prints in your final message; fix any that's a no. If you can't run commands (no copy of the repo, e.g. editing through a GitHub connector), open the lesson files about the code you changed and answer each one's "Check before you finish" question in your final message instead.
 
 1. [high] Kalshi keys can be Ed25519 (dashboard default) or RSA. Sign timestamp+METHOD+path (no query) with Ed25519 directly, or with RSA-PSS SHA-256. → `.codela/lessons/kalshi-request-signing-must-support-both-ed25519-a-4cb55e.md`
 2. [high] Referrer-Policy: no-referrer makes Chrome send Origin: null on the login POST, which origin_ok rejects; use same-origin and gate null on Sec-Fetch-Site. → `.codela/lessons/referrer-policy-no-referrer-makes-chrome-send-orig-f6723d.md`

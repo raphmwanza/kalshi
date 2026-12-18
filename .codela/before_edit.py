@@ -28,7 +28,8 @@ in one line each (as context, never a pause; each once per session, none already
 When the agent is about to finish (Stop, Claude Code and Codex), seeing a lesson isn't checking a change against it: if
 it changed production code in this session, the lessons it was shown, listed or briefed that are about a changed file
 (or were briefed) and have a check question (`check` in anchors.json) are put to it once, at most STOP_AT_ONCE, most
-severe first: answer each from your diff, fix what's a no. Once per session; never while it's already finishing
+severe first: answer each from your diff, fix what's a no. A lesson that wasn't briefed is asked only when the change's
+code lines (comments and blank lines left out) contain its code words: never just because it's about the file. Once per session; never while it's already finishing
 because of a Stop hook (stop_hook_active), never for tests or docs only. It decides from this session's state and git
 alone (no network); like every showing, the lesson ids asked about are then counted.
 
@@ -106,6 +107,7 @@ MESSAGE_ARG = re.compile(r"""(?:^|\s)(?:-m|--message|--body|--title|--notes|-F)(
 NOT_A_FILE = re.compile(r"\d*>>?\s*/dev/null\b|\d*>&\s*\d+|&>\s*/dev/null\b")
 HEREDOC = re.compile(r"""<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1""")
 # A here-document fed to one of these is a script (code that may write files), not message text.
+QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")   # quoted text in a shell command
 INTERPRETER = re.compile(r"(?:^|[\s/])(?:python[0-9.]*|node|deno|bun|ruby|perl|bash|sh|zsh)(?:\s|$)")
 SEPARATOR = re.compile(r"&&|\|\||;|\||\(|\n")   # between commands: the here-document belongs to the last one
 # Pause only when the change clearly does what a lesson is about: it contains one of the lesson's specific code words
@@ -237,7 +239,8 @@ def writes_to(command, rel, root, cwd):
         for _, target in REDIRECT.findall(seg):
             if relative(target, root, cwd) == rel:
                 return True
-        if WRITE_TOOL.search(seg) or INTERPRETER.search(seg):
+        bare = QUOTED.sub(" ", seg)   # a tool named inside quotes is text (a jq filter's `.patch`), not a command
+        if WRITE_TOOL.search(bare) or INTERPRETER.search(bare):
             return True
     return False
 
@@ -586,7 +589,13 @@ def new_request(session, roots):
     repeat, and a long session used to ask each lesson once in hours (the owner's test, Dec 16, 2026)."""
     path = done_path(session)
     state = read_state(path)
-    state.update(since=time.time(), written={}, related=[], asked_now=[], fixes=[])
+    bases = {}
+    for root in roots:   # the commit each copy is at now: committed work counts too (base_of), and its branch
+        sha = head_of(root)
+        if sha:
+            bases[root] = sha
+            bases[BRANCH_KEY + root] = branch_of(root)
+    state.update(since=time.time(), written={}, related=[], asked_now=[], fixes=[], bases=bases)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(state, f)
     for root in roots:
@@ -623,14 +632,87 @@ def note_done(session, root=None, written=(), related=()):
             json.dump(state, f)
 
 
-def git_changed(root, since):
-    """Code files changed in this copy of the repo since the session started, by git: changed against the last commit
-    (staged or not) and new untracked files, modified after `since` (a change the person left before the session isn't
-    the agent's). A fallback for writes the hook didn't see; no git: none."""
+def head_of(root):
+    """The commit this copy of the repo is at, or "" (no git, no commit yet)."""
+    try:
+        r = subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=root, capture_output=True, text=True,
+                           timeout=3)
+    except Exception:
+        return ""
+    sha = r.stdout.strip() if r.returncode == 0 else ""
+    return sha if re.fullmatch(r"[0-9a-f]{40,64}", sha) else ""
+
+
+BRANCH_KEY = "branch:"   # bases[BRANCH_KEY + root]: the branch the copy was on when the person asked ("" = detached)
+
+
+def _git_out(root, *args):
+    try:
+        r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=3)
+    except Exception:
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def branch_of(root):
+    """The branch this copy is on, or "" (detached, no git)."""
+    return _git_out(root, "symbolic-ref", "-q", "--short", "HEAD")
+
+
+def main_base(root):
+    """Where this branch left the repo's main branch (the remote's default, else origin/main or origin/master), or ""."""
+    ref = _git_out(root, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    for cand in ([ref] if ref else []) + ["origin/main", "origin/master"]:
+        if _git_out(root, "rev-parse", "-q", "--verify", cand + "^{commit}"):
+            sha = _git_out(root, "merge-base", "HEAD", cand)
+            if re.fullmatch(r"[0-9a-f]{40,64}", sha):
+                return sha
+    return ""
+
+
+def base_of(root, bases):
+    """What this request's change is measured against: the commit the copy was at when the person asked (new_request),
+    so work Claude committed during the request still counts, else the last commit. Cloud sessions are told to commit
+    and push before they finish; against HEAD the engine check then saw nothing and the older rule asked instead (the
+    owner's session, Dec 16, 2026)."""
+    sha = (bases or {}).get(root) if isinstance(bases, dict) else None
+    if not (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40,64}", sha)):
+        return "HEAD"
+    try:
+        r = subprocess.run(["git", "cat-file", "-e", sha + "^{commit}"], cwd=root, capture_output=True, timeout=3)
+        exists = r.returncode == 0
+    except Exception:
+        exists = False
+    # Switched branches since the person asked (or the start commit is no longer behind this one: reset, rebase)?
+    # Then the change is this branch's own work since it left main: diffed against the old commit, it took in other
+    # people's merged work the new branch already had, and asked about lessons on files Claude never touched (the
+    # owner's session, Dec 17, 2026: a website-only change was asked about deploy windows and lesson approvals).
+    was = bases.get(BRANCH_KEY + root)
+    moved = isinstance(was, str) and was != branch_of(root)
+    if exists and not moved:
+        try:
+            r = subprocess.run(["git", "merge-base", "--is-ancestor", sha, "HEAD"], cwd=root, capture_output=True,
+                               timeout=3)
+            moved = r.returncode == 1
+        except Exception:
+            pass
+    if moved:
+        mb = main_base(root)
+        if mb:
+            return mb
+    return sha if exists else "HEAD"
+
+
+def git_changed(root, since, bases=None):
+    """Code files changed in this copy of the repo since the session started, by git: changed against the commit the
+    request started from (`base_of`; committed since or not, staged or not) and new untracked files, modified after
+    `since` (a change the person left before the session isn't the agent's). A fallback for writes the hook didn't
+    see; no git: none."""
     if not isinstance(since, (int, float)):
         return []
     out = []
-    for args in (["diff", "--name-only", "--relative", "HEAD"], ["ls-files", "--others", "--exclude-standard"]):
+    for args in (["diff", "--name-only", "--relative", base_of(root, bases)],
+                 ["ls-files", "--others", "--exclude-standard"]):
         try:
             r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=3)
         except Exception:
@@ -646,6 +728,28 @@ def git_changed(root, since):
         except OSError:
             pass   # deleted: nothing to check in it
     return keep
+
+
+def confirm_writes(root, rels, bases=None):
+    """The files the hook saw being written that git agrees changed (against the request's start, `base_of`, or new
+    and untracked). A shell command is only read for writes, so a read can look like one: reading a pull request with
+    `--jq '…select(.filename=="shop/routes.py")|.patch'` counted as writing shop/routes.py (a file not even in that
+    copy), and the finish check then asked about lessons on a request that changed no code (the owner's session,
+    Dec 17, 2026). No git (or it fails): the hook's own list, as before."""
+    rels = [r for r in rels or [] if isinstance(r, str)]
+    if not rels:
+        return []
+    seen = set()
+    for args in (["diff", "--name-only", "--relative", base_of(root, bases)],
+                 ["ls-files", "--others", "--exclude-standard"]):
+        try:
+            r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=3)
+        except Exception:
+            return rels
+        if r.returncode != 0:
+            return rels
+        seen |= {x.strip() for x in r.stdout.splitlines() if x.strip()}
+    return [r for r in rels if r in seen]
 
 
 def said(session, data=None, first=""):
@@ -785,7 +889,7 @@ def fix_usage(session, data):
         return ""
     root = repo_root(data)
     written = any(state.get("written", {}).values()) if isinstance(state.get("written"), dict) else False
-    if not written and not git_changed(root, state.get("since")):
+    if not written and not git_changed(root, state.get("since"), state.get("bases")):
         return ""                       # it read the task but changed no code: not a fix (yet)
     use = tokens_since(str(data.get("transcript_path") or ""), state.get("since"))
     if not use:
@@ -811,7 +915,9 @@ def fix_usage(session, data):
 def finish(data):
     """Stop: before the agent finishes, put to it once the check questions of the lessons it saw in this session that
     are about the production code it changed (or were in the task-start briefing), at most STOP_AT_ONCE, most severe
-    first. In eval round 36 (#417) the agent was briefed on "page calls: the median of the newest requests, never a
+    first. Only briefed lessons are asked as they are; any other only when the change's code lines contain its code
+    words (`change_code_text`, `score`): the file's most severe lessons never fill the three (shop-demo, Dec 17, 2026:
+    a comment-only commit was asked about inventory batching). In eval round 36 (#417) the agent was briefed on "page calls: the median of the newest requests, never a
     mean; never the fire drill's page", reminded at its first code write, and still wrote a mean and listed the drill's
     page, twice: seeing a lesson isn't checking a change against it. The stop is blocked once with the questions; a
     Stop that comes from that (stop_hook_active) or a later one in the session finishes as asked."""
@@ -837,7 +943,8 @@ def finish(data):
         brief_ids |= set(briefed.get("current") or [])   # this request's briefing, not the session's
     # Codela's check said which lessons this change may repeat (none: finish as asked); this request's briefing goes
     # with it, so a briefed lesson is judged even when the new code has none of its words (eval round 36, #417)
-    engine = engine_pick(roots, written, state.get("since"), set(state.get("asked_now") or []), sorted(brief_ids))
+    engine = engine_pick(roots, written, state.get("since"), set(state.get("asked_now") or []), sorted(brief_ids),
+                         state.get("bases"))
     if engine is not None:
         pick, report, digest = engine
         if not pick:
@@ -852,10 +959,12 @@ def finish(data):
         files = anchors.get("files") if isinstance(anchors.get("files"), dict) else {}
         if not any(isinstance(l, dict) and l.get("check") for ls in files.values() if isinstance(ls, list) for l in ls):
             continue                 # no lesson here has a check question yet
-        changed = {r for r in (written.get(root) or []) + git_changed(root, state.get("since"))
+        changed = {r for r in confirm_writes(root, written.get(root), state.get("bases"))
+                   + git_changed(root, state.get("since"), state.get("bases"))
                    if isinstance(r, str) and CODE_EXT.search(r) and not NOT_CODE.search(r)}
         if not changed:
             continue
+        code = None  # the change's code lines, read once and only when a lesson that wasn't briefed needs them
         about = {}   # lesson id -> (lesson, is it about a changed file)
         for rel, ls in files.items():
             if rel == "*" or not isinstance(ls, list):
@@ -869,15 +978,92 @@ def finish(data):
             q = l.get("check")
             if not isinstance(q, str) or not q.strip() or lid in asked or lid in found:
                 continue
-            if lid in brief_ids or (lid in seen and (hit or lid in related)):
-                found[lid] = (order.get(l.get("severity"), 4), len(found), l)
-                if not report and isinstance(anchors.get("report"), str):
-                    report = anchors["report"]
+            if lid not in brief_ids:     # the person asked about a briefed one; any other must match the change
+                if not (lid in seen and (hit or lid in related)):
+                    continue
+                if code is None:
+                    code = change_code_text(root, changed, state.get("bases"))
+                if not score(l, code):
+                    continue         # about this file, not about what changed in it: never asked to fill the three
+            found[lid] = (order.get(l.get("severity"), 4), len(found), l)
+            if not report and isinstance(anchors.get("report"), str):
+                report = anchors["report"]
     if not found:
         return said(session, data)
     pick = [l for *_, l in sorted(found.values(), key=lambda x: x[:2])][:STOP_AT_ONCE]
     # once each, also those past the cap: the agent finishes next time
     return ask_checks(path, state, asked | set(found), pick, report, CHECK_HEAD)
+
+
+# Comment lines don't make a change "about" a lesson: on shop-demo (Dec 17, 2026) a commit that only added a comment to
+# shop/routes.py was asked about inventory batching (the same rule as `lessons_for.py --diff`'s `code_lines`).
+_DIRECTIVE = re.compile(r"#(?:include|define|undef|ifn?def|if|elif|else|endif|pragma|import|error|warning|line)\b|#!?\[")
+
+
+def code_lines(lines):
+    """The lines that are code: blank lines and whole-line comments (#, //, /* … */ and its * lines, SQL's --, <!-- -->)
+    left out. A comment after code keeps the line; C's #include / #define and Rust's #[…] are code."""
+    out, block = [], False
+    for ln in lines:
+        s = ln.strip()
+        if block:
+            if "*/" in s:
+                block = False
+                rest = s.split("*/", 1)[1].strip()
+                if rest and not rest.startswith(("//", "/*")):
+                    out.append(ln)
+            continue
+        if not s:
+            continue
+        if s.startswith(("/*", "{/*")):
+            rest = s.split("/*", 1)[1]
+            if "*/" not in rest:
+                block = True
+            elif rest.split("*/", 1)[1].strip().strip("}").strip():
+                out.append(ln)          # /* note */ call(): code after the comment
+            continue
+        if (s.startswith(("//", "<!--", "*/", "-- ")) or s in ("--", "*") or s.startswith("* ")
+                or (s.startswith("#") and not _DIRECTIVE.match(s))):
+            continue
+        out.append(ln)
+    return out
+
+
+def changed_lines(diff):
+    """The lines a git diff adds or removes (inside its hunks: never the ---/+++ file headers)."""
+    out, in_hunk = [], False
+    for ln in diff.splitlines():
+        if ln.startswith("diff --git"):
+            in_hunk = False
+        elif ln.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and ln[:1] in "+-":
+            out.append(ln[1:])
+    return out
+
+
+def change_code_text(root, changed, bases=None, limit=200000):
+    """This request's change to the files `changed`, its code lines only (`code_lines`): the lines added or removed
+    against the request's start (`base_of`) and new untracked files whole. Without git, the files' whole text."""
+    files = sorted(changed)[:FINISH_MAX_FILES]
+    lines, whole = [], files
+    try:
+        r = subprocess.run(["git", "diff", base_of(root, bases), "--", *files], cwd=root, capture_output=True,
+                           text=True, timeout=5)
+        if r.returncode == 0:
+            lines = changed_lines(r.stdout)
+            r = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "--", *files], cwd=root,
+                               capture_output=True, text=True, timeout=5)
+            whole = [x.strip() for x in r.stdout.splitlines() if x.strip()] if r.returncode == 0 else []
+    except Exception:
+        pass
+    for rel in whole:
+        try:
+            with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
+                lines += f.read(limit).splitlines()
+        except OSError:
+            continue
+    return "\n".join(code_lines(lines))[:limit]
 
 
 CHECK_HEAD = ("Codela: before you finish, check your change against these lessons from this repo's production history. "
@@ -911,13 +1097,15 @@ def ask_checks(path, state, asked, pick, report, head, notice=""):
     tell_codela([l["id"] for l in pick], "check")
 
 
-def change_diff(root, changed):
-    """This request's change to the production code files `changed`, as a git diff: against the last commit, and new
-    untracked files in full. "" without git."""
+def change_diff(root, changed, bases=None):
+    """This request's change to the production code files `changed`, as a git diff: against the commit the request
+    started from (`base_of`, so what Claude committed meanwhile is in it), and new untracked files in full. "" without
+    git."""
     files = sorted(changed)[:FINISH_MAX_FILES]
     out = ""
     try:
-        r = subprocess.run(["git", "diff", "HEAD", "--", *files], cwd=root, capture_output=True, text=True, timeout=5)
+        r = subprocess.run(["git", "diff", base_of(root, bases), "--", *files], cwd=root, capture_output=True, text=True,
+                           timeout=5)
         out = r.stdout if r.returncode == 0 else ""
         r = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "--", *files], cwd=root,
                            capture_output=True, text=True, timeout=5)
@@ -956,7 +1144,7 @@ def post_finish(report, diff, briefed=(), body=None):
         return json.loads(r.read(200000).decode() or "{}")
 
 
-def engine_change(roots, written, since, empty=False):
+def engine_change(roots, written, since, empty=False, bases=None):
     """(report token, diff) of this request's change to production code, in the first copy of the repo whose
     anchors.json turns Codela's check on (`finish_check`: "engine"); None when none does or nothing changed (`empty`:
     (report token, "") then, for the re-check: an agent that undid its risky edit leaves no change behind)."""
@@ -966,20 +1154,20 @@ def engine_change(roots, written, since, empty=False):
         report = anchors.get("report") if isinstance(anchors.get("report"), str) else ""
         if anchors.get("finish_check") != "engine" or not report:
             continue
-        changed = {r for r in (written.get(root) or []) + git_changed(root, since)
+        changed = {r for r in confirm_writes(root, written.get(root), bases) + git_changed(root, since, bases)
                    if isinstance(r, str) and CODE_EXT.search(r) and not NOT_CODE.search(r)}
-        diff = change_diff(root, changed) if changed else ""
+        diff = change_diff(root, changed, bases) if changed else ""
         if diff.strip():
             return report, diff
         first = first or (report, "")
     return first if empty else None
 
 
-def engine_pick(roots, written, since, asked, briefed=()):
+def engine_pick(roots, written, since, asked, briefed=(), bases=None):
     """(lessons to ask [{id, check, file, story}], report token, the change's hash) from Codela's check of this
     request's change (app/finish_check.py); None when no repo turns it on, nothing changed, or the check couldn't answer
     (the hook's own rule then decides, as before). Only then does code leave the machine."""
-    change = engine_change(roots, written, since)
+    change = engine_change(roots, written, since, bases=bases)
     if not change:
         return None
     report, diff = change
@@ -1029,7 +1217,7 @@ def recheck(session, data):
         pass
     written = state.get("written") if isinstance(state.get("written"), dict) else {}
     roots = list(dict.fromkeys([repo_root(data)] + [r for r in written if isinstance(r, str)]))
-    change = engine_change(roots, written, state.get("since"), empty=True)
+    change = engine_change(roots, written, state.get("since"), empty=True, bases=state.get("bases"))
     if not change:
         return ""
     report, diff = change

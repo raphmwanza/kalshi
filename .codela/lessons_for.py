@@ -15,8 +15,10 @@ files without recorded numbers are also looked up live, and the key goes to api.
 aren't made any more: for live numbers, sign in to Codela's production_facts tool from Claude Code, Cursor or Codex on
 your computer (https://usecodela.com/docs/agent-tools).
 
-`--diff`, before you finish: the lessons about the code files you changed (git: changed against the last commit, staged
-or not, and new untracked files), and each one's check question to answer from your diff; fix what's a no.
+`--diff`, before you finish (also after you commit): the lessons about the code files you changed (git: changed since
+this branch left the repo's main branch, committed or not, and new untracked files; without a main branch to compare
+with, against the last commit), and the check questions of those your change's code is about (its code words in the
+lines you added or removed; comments and blank lines don't count), to answer from your diff; fix what's a no.
 
 `--fix <id>` prints one open production problem's task (a fix task, or one to look into), as Codela has it now, with the
 repo's report token from anchors.json (it reads that repo's open problems only; no key); without Codela, the copy in
@@ -192,10 +194,32 @@ def fix_task(task_id, root):
     return f"Codela: no task {task_id} here" + (f" ({why})." if why else ".")
 
 
+def _git(root, *args):
+    try:
+        r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=10)
+    except Exception:
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def base_of(root):
+    """What "your change" is measured against: where this branch left the repo's main branch (the remote's default
+    branch, else origin/main or origin/master), so work already committed counts too, else the last commit. Cloud agents
+    (Codex in the cloud) commit before they finish, and against the last commit the check then saw no change at all."""
+    ref = _git(root, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    for cand in ([ref] if ref else []) + ["origin/main", "origin/master"]:
+        if _git(root, "rev-parse", "-q", "--verify", cand + "^{commit}"):
+            sha = _git(root, "merge-base", "HEAD", cand)
+            if re.fullmatch(r"[0-9a-f]{40,64}", sha):
+                return sha
+    return "HEAD"
+
+
 def changed_code(root):
-    """The code files changed in this copy of the repo: against the last commit (staged or not) and new untracked ones."""
+    """The code files changed in this copy of the repo: since the branch left the main branch (`base_of`; committed or
+    not, staged or not) and new untracked ones."""
     out = []
-    for args in (["diff", "--name-only", "--relative", "HEAD"], ["ls-files", "--others", "--exclude-standard"]):
+    for args in (["diff", "--name-only", "--relative", base_of(root)], ["ls-files", "--others", "--exclude-standard"]):
         try:
             r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=10)
         except Exception:
@@ -206,12 +230,96 @@ def changed_code(root):
             and os.path.exists(os.path.join(root, r))]
 
 
+ASK_AT_ONCE = 3      # check questions --diff asks, like the hook's finish check: a wall of them gets skimmed
+# Only lessons whose code words the change's code lines contain are asked, never topped up with the file's most severe:
+# on shop-demo (Dec 17, 2026) a commit that only added a comment to shop/routes.py got three questions about inventory
+# batching, and questions about code the change never touched teach agents to skip the check.
+_DIRECTIVE = re.compile(r"#(?:include|define|undef|ifn?def|if|elif|else|endif|pragma|import|error|warning|line)\b|#!?\[")
+
+
+def code_lines(lines):
+    """The lines that are code: blank lines and whole-line comments (#, //, /* … */ and its * lines, SQL's --, <!-- -->)
+    left out. A comment after code keeps the line; C's #include / #define and Rust's #[…] are code."""
+    out, block = [], False
+    for ln in lines:
+        s = ln.strip()
+        if block:
+            if "*/" in s:
+                block = False
+                rest = s.split("*/", 1)[1].strip()
+                if rest and not rest.startswith(("//", "/*")):
+                    out.append(ln)
+            continue
+        if not s:
+            continue
+        if s.startswith(("/*", "{/*")):
+            rest = s.split("/*", 1)[1]
+            if "*/" not in rest:
+                block = True
+            elif rest.split("*/", 1)[1].strip().strip("}").strip():
+                out.append(ln)          # /* note */ call(): code after the comment
+            continue
+        if (s.startswith(("//", "<!--", "*/", "-- ")) or s in ("--", "*") or s.startswith("* ")
+                or (s.startswith("#") and not _DIRECTIVE.match(s))):
+            continue
+        out.append(ln)
+    return out
+
+
+def changed_lines(diff):
+    """The lines a git diff adds or removes (inside its hunks: never the ---/+++ file headers, so a removed SQL
+    comment or an added `++i;` isn't taken for one)."""
+    out, in_hunk = [], False
+    for ln in diff.splitlines():
+        if ln.startswith("diff --git"):
+            in_hunk = False
+        elif ln.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and ln[:1] in "+-":
+            out.append(ln[1:])
+    return out
+
+
+def change_text(root, rels, limit=200_000):
+    """The code lines this change added or removed in those files (whole text for a new, untracked file), comments and
+    blank lines left out (`code_lines`): a comment saying "checkout" isn't a change to checkout."""
+    base, out = base_of(root), []
+    for rel in rels:
+        d = _git(root, "diff", "--relative", base, "--", rel)
+        if d:
+            out += changed_lines(d)
+        else:
+            try:
+                with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
+                    out += f.read(limit).splitlines()
+            except Exception:
+                pass
+    return "\n".join(code_lines(out))[:limit]
+
+
+def score(lesson, text):
+    """How many of a lesson's code words the change contains (whole words for identifiers, whole segments for routes):
+    the before-edit hook's own matching."""
+    n = 0
+    for k in lesson.get("keys") or []:
+        if not isinstance(k, str) or not k or k.strip("/") not in text:
+            continue
+        if "/" in k:
+            core = re.escape(k.strip("/"))
+            n += re.search(r"(?:(?<=/)|(?<![A-Za-z0-9_./-]))" + core + r"(?![A-Za-z0-9_/-])", text) is not None
+        elif "." in k or "-" in k:
+            n += re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(k) + r"(?![A-Za-z0-9_-])", text) is not None
+        else:
+            n += re.search(r"(?<![A-Za-z0-9_])" + re.escape(k) + r"(?![A-Za-z0-9_])", text) is not None
+    return n
+
+
 def diff_check(root, files):
     """--diff: (text, lesson ids, ids whose check question was printed) for the code files changed here."""
     rels = changed_code(root)
     if not rels:
-        return ("Codela: no changed code files here (git: changes against the last commit and new untracked files; "
-                "tests and docs left out)."), [], []
+        return ("Codela: no changed code files here (git: changes since this branch left the main branch, committed or "
+                "not, and new untracked files; tests and docs left out)."), [], []
     text, ids = lessons_text(rels, files)
     order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     asks, seen = [], set()
@@ -223,12 +331,26 @@ def diff_check(root, files):
                             and l.get("id") not in seen:
                         seen.add(l.get("id"))
                         asks.append(l)
-    asks.sort(key=lambda l: order.get(l.get("severity"), 4))
-    if asks:
-        text += ("\n\nBefore you finish, answer each from your diff; if any answer is no, fix it first (one that isn't "
-                 "about your change: say so):\n" + "\n".join(f"{i}. {' '.join(l['check'].split())} → {l.get('file', '')}"
-                                                         for i, l in enumerate(asks, 1)))
-    return f"Changed code files: {', '.join(rels)}\n\n" + text, ids, [l["id"] for l in asks if l.get("id")]
+    text_of_change = change_text(root, rels) if asks else ""
+    hits = {l.get("id"): score(l, text_of_change) for l in asks}
+    # only the lessons whose code words the change's code contains, closest first: never padded with the most severe
+    matched = sorted((l for l in asks if hits.get(l.get("id"))),
+                     key=lambda l: (-hits.get(l.get("id"), 0), order.get(l.get("severity"), 4)))
+    pick = matched[:ASK_AT_ONCE]
+    rest = len(asks) - len(pick)
+    if pick:
+        text += ("\n\nBefore you finish, answer each from your diff, in your final message; if any answer is no, fix it "
+                 "first (one that isn't about your change: say so):\n" + "\n".join(f"{i}. {' '.join(l['check'].split())} → {l.get('file', '')}"
+                                                         for i, l in enumerate(pick, 1)))
+        if rest > 0:
+            text += (f"\n({rest} other lesson{'s' if rest > 1 else ''} about these files, listed above, "
+                     f"{'are' if rest > 1 else 'is'} further from your change: check them only if your change does what "
+                     "they warn about.)")
+    elif asks:
+        text += (f"\n\nCodela: none of the {len(asks)} lesson{'s' if len(asks) > 1 else ''} about these files (listed "
+                 "above) is about the code you changed (comments and blank lines don't count), so there's no question "
+                 "to answer. Check one only if your change does what it warns about.")
+    return f"Changed code files: {', '.join(rels)}\n\n" + text, ids, [l["id"] for l in pick if l.get("id")]
 
 
 def main(argv):
