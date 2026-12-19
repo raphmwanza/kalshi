@@ -94,9 +94,10 @@ GENERIC = set("""database error errors performance perf api code app server data
 bug bugs feature features job jobs email emails service services user users slow fast speed latency issue issues problem
 problems web site frontend backend ui""".split())
 TOOLS_EDIT = ("Edit", "Write", "MultiEdit", "NotebookEdit")
-# Not production code: tests, docs, and the agents' and Codela's own files. New code there gets no lessons from elsewhere
-# (it would also use up the once-per-session showing before the real code is written).
-NOT_CODE = re.compile(r"(?:^|/)(?:\.codela|\.claude|\.codex|\.agents|\.cursor|\.github|docs?|tests?|__tests__|spec)/"
+# Not production code: tests, docs, evals, examples, and the agents' and Codela's own files (the folders of Codela's
+# `lesson_prs.is_non_runtime_file`). New code there gets no lessons from elsewhere (it would also use up the
+# once-per-session showing before the real code is written), and it is never part of the change the finish check judges.
+NOT_CODE = re.compile(r"(?:^|/)(?:\.codela|\.claude|\.codex|\.agents|\.cursor|\.github|docs?|tests?|__tests__|spec|evals?|examples?)/"
                       r"|(?:^|/)test_[^/]*$|_test\.[a-z]+$|\.(?:test|spec)\.[a-z]+$|\.(?:md|mdx|rst)$", re.I)
 # A shell command that may change a file it names: redirection, in-place editors, copies and moves, scripts.
 WRITES = re.compile(r">|\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\b(cp|mv|dd|truncate|patch|ed|ex)\b|"
@@ -382,6 +383,10 @@ def named_code(lesson, prompt):
 # What Claude Code itself puts in a turn (a background task finished, a slash command's output): not a request.
 NOTICE = re.compile(r"^\s*<(?:task-notification|system-reminder|local-command-[a-z]+|command-(?:name|message|args)|"
                     r"bash-(?:notification|stdout|stderr|input)|user-prompt-submit-hook)\b")
+# A record of what was said aloud on a voice call beside the session (the Claude app's voice mode): the assistant's own
+# spoken replies, not a request. Briefed as one, its words picked the lessons: 6 of the owner's 15 briefings on Dec 18,
+# 2026 matched what the voice assistant had said ("pull request checks", "fix check"), not what the person asked.
+SPOKEN = re.compile(r"^\s*(?:<voice-call-talk\b|\[Latest talk,|What follows was passed in\b[^\n]{0,120}voice call)")
 
 
 def brief(data, root, anchors, live=None, told=None):
@@ -410,11 +415,22 @@ def brief(data, root, anchors, live=None, told=None):
                 lessons[l["id"]][1].add(rel)
     order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     scored = []
+    holders, grep = {}, {}
+    for lid, (l, _) in lessons.items():
+        for k in set(l.get("keys") or []):
+            holders.setdefault(k, set()).add(lid)
+    count = {k: len(v) for k, v in holders.items()}
     for lid, (l, where) in lessons.items():
         if lid in seen:
             continue
-        sc = 2 * topic_score(l.get("topics"), seq) + 2 * named_code(l, prompt) + 3 * bool(where & set(named))
+        # The request must point at the lesson's code: one of its files, or one of its specific code words
+        # (strong_hits). A topic said in the request only orders them. Topics alone used to brief: on SigNoz (Dec 18,
+        # 2026, 120 real requests) 68 got a briefing and 3 of a sampled 30 lessons were relevant; with only each
+        # change's title as the request, 35 did, and 2 of the 19 judged. A topic names a feature ("infra monitoring"),
+        # and a lesson in that feature is rarely about the change at hand.
+        sc = 2 * len(strong_hits(l, prompt, root, count, set(), grep)) + 3 * bool(where & set(named))
         if sc > 0:
+            sc += topic_score(l.get("topics"), seq)
             scored.append((-sc, order.get(l.get("severity"), 4), lid, l))
     pick = [l for *_, l in sorted(scored)[:BRIEF_AT_ONCE]]
     lines_facts, fact_files = [], []
@@ -463,6 +479,41 @@ def brief(data, root, anchors, live=None, told=None):
     tell_codela([l.get("id") for l in pick if l.get("id")], "brief", sorted(set(fact_files)), told)
 
 
+WEB_EXT = {"ts", "tsx", "js", "jsx", "mjs", "cjs", "vue", "svelte"}
+C_EXT = {"c", "h", "cc", "cpp", "hpp", "m", "mm"}
+
+
+def kind_of(path):
+    """The kind of code a file is, by its ending: the website's languages are one kind, the C family another, every
+    other language its own. "" for a folder or a file with no ending."""
+    ext = os.path.splitext(str(path or ""))[1].lstrip(".").lower()
+    return "web" if ext in WEB_EXT else "c" if ext in C_EXT else ext
+
+
+def lesson_kinds(files):
+    """{lesson id: the kinds of code its files are}; None for a lesson anchored to a folder or to no file (any kind)."""
+    out = {}
+    for rel, ls in (files or {}).items():
+        if not isinstance(ls, list):
+            continue
+        kind = kind_of(rel) if rel != "*" and not rel.endswith("/") else ""
+        for l in ls:
+            if isinstance(l, dict) and l.get("id"):
+                if not kind or out.get(l["id"], set()) is None:
+                    out[l["id"]] = None
+                else:
+                    out.setdefault(l["id"], set()).add(kind)
+    return out
+
+
+def same_kind(lid, kinds, rels):
+    """Is any of these files the kind of code the lesson is about? A lesson about the server's Python code has nothing
+    to say about a web component: briefed for a request to rename a button, three backend lessons came back when the
+    component was written and were asked about when it was finished (a review of the hook, Dec 18, 2026)."""
+    mine = kinds.get(lid)
+    return mine is None or bool(mine & {kind_of(r) for r in rels})
+
+
 def recall(session, roots, anchors, wrote_code, shown_now):
     """(context text, lesson ids): at the first code write after a briefing, the briefed lessons again, one line each.
     The briefing comes before any file is opened, and by the time the agent writes code it has forgotten it: in eval
@@ -488,7 +539,9 @@ def recall(session, roots, anchors, wrote_code, shown_now):
         except Exception:
             pass
         order = [i for i in state.get("current") or [] if isinstance(i, str)]   # this request's briefing only
-        due = [i for i in order if i not in done and i not in shown_now]
+        kinds = lesson_kinds(anchors.get("files"))
+        # only at a write of the kind of code the lesson is about; the others wait for one (never marked recalled)
+        due = [i for i in order if i not in done and i not in shown_now and same_kind(i, kinds, wrote_code)]
         if not due:
             return "", []
         state["recalled"] = sorted(set(state.get("recalled") or []) | set(due))   # once, also those past the cap
@@ -915,8 +968,8 @@ def fix_usage(session, data):
 def finish(data):
     """Stop: before the agent finishes, put to it once the check questions of the lessons it saw in this session that
     are about the production code it changed (or were in the task-start briefing), at most STOP_AT_ONCE, most severe
-    first. Only briefed lessons are asked as they are; any other only when the change's code lines contain its code
-    words (`change_code_text`, `score`): the file's most severe lessons never fill the three (shop-demo, Dec 17, 2026:
+    first. Only briefed lessons are asked as they are; any other only when the change's code lines contain one of its
+    specific code words (`change_code_text`, `strong_hits`), closest first: the file's most severe lessons never fill the three (shop-demo, Dec 17, 2026:
     a comment-only commit was asked about inventory batching). In eval round 36 (#417) the agent was briefed on "page calls: the median of the newest requests, never a
     mean; never the fire drill's page", reminded at its first code write, and still wrote a mean and listed the drill's
     page, twice: seeing a lesson isn't checking a change against it. The stop is blocked once with the questions; a
@@ -965,6 +1018,8 @@ def finish(data):
         if not changed:
             continue
         code = None  # the change's code lines, read once and only when a lesson that wasn't briefed needs them
+        count, own, grep = {}, set(), {}   # for strong_hits: how many lessons hold each code word, the changed files' names
+        kinds = lesson_kinds(files)
         about = {}   # lesson id -> (lesson, is it about a changed file)
         for rel, ls in files.items():
             if rel == "*" or not isinstance(ls, list):
@@ -978,19 +1033,37 @@ def finish(data):
             q = l.get("check")
             if not isinstance(q, str) or not q.strip() or lid in asked or lid in found:
                 continue
+            if lid in brief_ids and not same_kind(lid, kinds, changed):
+                continue             # briefed, but the request changed another kind of code than the lesson's
             if lid not in brief_ids:     # the person asked about a briefed one; any other must match the change
                 if not (lid in seen and (hit or lid in related)):
                     continue
                 if code is None:
                     code = change_code_text(root, changed, state.get("bases"))
-                if not score(l, code):
+                    in_lessons = {}
+                    for ls2 in files.values():
+                        for l2 in ls2 if isinstance(ls2, list) else []:
+                            for k in set(l2.get("keys") or []) if isinstance(l2, dict) else ():
+                                in_lessons.setdefault(k, set()).add(l2.get("id"))
+                    count = {k: len(v) for k, v in in_lessons.items()}
+                    own = {os.path.splitext(os.path.basename(r.rstrip("/")))[0] for r in changed}
+                # Only a specific code word ties a lesson to the change (the pause's rule, `strong_hits`): any code
+                # word did until Dec 18, 2026, and one that is all over the lesson's own file (`gRPC`, `getState`,
+                # `change_type` on the OpenTelemetry Collector) asked about changes that had nothing to do with it.
+                hits = strong_hits(l, code, root, count, own, grep)
+                if not hits:
                     continue         # about this file, not about what changed in it: never asked to fill the three
-            found[lid] = (order.get(l.get("severity"), 4), len(found), l)
+                near = (-len(hits), -score(l, code))
+            else:
+                near = (-1, 0)       # briefed for this request: as near as one specific word
+            found[lid] = (near, order.get(l.get("severity"), 4), len(found), l)
             if not report and isinstance(anchors.get("report"), str):
                 report = anchors["report"]
     if not found:
         return said(session, data)
-    pick = [l for *_, l in sorted(found.values(), key=lambda x: x[:2])][:STOP_AT_ONCE]
+    # closest to the change first, then most severe: by severity alone, a file's three most severe matches took the
+    # three questions and the lesson the change really repeated went unasked
+    pick = [l for *_, l in sorted(found.values(), key=lambda x: x[:3])][:STOP_AT_ONCE]
     # once each, also those past the cap: the agent finishes next time
     return ask_checks(path, state, asked | set(found), pick, report, CHECK_HEAD)
 
@@ -1074,6 +1147,8 @@ ENGINE_HEAD = ("Codela: before you finish, check your change against these lesso
             "it first (one that isn't about your change: say so in a line and finish):")
 FINISH_API = "https://api.usecodela.com/api/agent/finish-check"
 FINISH_TIMEOUT = 10        # Codela answers in about a second; the person is waiting for Claude to finish
+FINISH_WAIT = 30           # ...unless its screen flagged something: then it confirms it first, and the hook asks again
+FINISH_POLL = 1.5          # seconds between asks
 FINISH_MAX_CHARS = 300000  # the change sent; Codela keeps the production files that fit its 60,000-character view
 FINISH_MAX_FILES = 50
 
@@ -1127,21 +1202,56 @@ def change_diff(root, changed, bases=None):
 
 def post_verify(report, diff, ids, changed):
     """Codela's re-check of the lessons it asked about, on the change as it is now."""
-    return post_finish(report, diff, body={"diff": diff, "only": list(ids)[:STOP_AT_ONCE], "changed": bool(changed)})
+    return post_finish(report, diff, body={"diff": diff, "only": list(ids)[:STOP_AT_ONCE], "changed": bool(changed),
+                                           "wait": True})
 
 
-def post_finish(report, diff, briefed=(), body=None):
+def post_finish(report, diff, briefed=(), body=None, asked=()):
     """Codela's answer to "which lessons may this change repeat?" (the repo's report token, no redirects followed)."""
     import urllib.request
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):   # the change goes to api.usecodela.com and nowhere else
         def redirect_request(self, *a, **k):
             return None
-    body = body or {"diff": diff, "briefed": list(briefed)[:10]}
+    # "wait": this hook can ask again, so Codela may take the time to confirm what its quick screen flagged
+    # "asked": what this request was already asked, so Codela neither judges it again nor counts it as a new question
+    body = body or {"diff": diff, "briefed": list(briefed)[:10], "wait": True, "asked": sorted(asked)[:50]}
     req = urllib.request.Request(FINISH_API, data=json.dumps(body).encode(), method="POST", headers={
         "X-Codela-Report": report, "Content-Type": "application/json", "User-Agent": "codela-before-edit/1"})
     with urllib.request.build_opener(NoRedirect).open(req, timeout=FINISH_TIMEOUT) as r:
         return json.loads(r.read(200000).decode() or "{}")
+
+
+def finish_result(report, ticket):
+    """Codela's answer to a check it was still confirming (the ticket it gave), or None while it isn't ready."""
+    import urllib.parse
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    req = urllib.request.Request(FINISH_API + "?ticket=" + urllib.parse.quote(str(ticket)), method="GET", headers={
+        "X-Codela-Report": report, "User-Agent": "codela-before-edit/1"})
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=5) as r:
+        if r.status != 200:
+            return None
+        return json.loads(r.read(200000).decode() or "{}")
+
+
+def finish_answer(report, diff, briefed, post=None, done="lessons", asked=()):
+    """Codela's lessons to ask for this change. Its quick screen answers at once when it flags nothing; when it flags
+    something, Codela confirms it against the change first (several seconds) and this asks again until it has, for at
+    most FINISH_WAIT seconds in all. `post` / `done`: the same for the re-check after the agent answered (its answer
+    has "outcome")."""
+    start = time.time()
+    answer = within(post or (lambda: post_finish(report, diff, briefed, asked=asked)), FINISH_TIMEOUT + 1)
+    ticket = answer.get("pending") if isinstance(answer, dict) else None
+    while isinstance(ticket, str) and ticket and time.time() - start < FINISH_WAIT:
+        time.sleep(FINISH_POLL)
+        got = within(lambda: finish_result(report, ticket), 6)
+        if isinstance(got, dict) and done in got:
+            return got
+    return answer
 
 
 def engine_change(roots, written, since, empty=False, bases=None):
@@ -1171,7 +1281,7 @@ def engine_pick(roots, written, since, asked, briefed=(), bases=None):
     if not change:
         return None
     report, diff = change
-    answer = within(lambda: post_finish(report, diff, briefed), FINISH_TIMEOUT + 1)
+    answer = finish_answer(report, diff, briefed, asked=asked)
     if not isinstance(answer, dict) or not isinstance(answer.get("lessons"), list):
         return None
     pick = []
@@ -1222,7 +1332,7 @@ def recheck(session, data):
         return ""
     report, diff = change
     changed = hashlib.sha1(diff.encode()).hexdigest() != pending.get("hash")
-    answer = within(lambda: post_verify(report, diff, ids, changed), FINISH_TIMEOUT + 1)
+    answer = finish_answer(report, diff, (), post=lambda: post_verify(report, diff, ids, changed), done="outcome")
     if not isinstance(answer, dict) or answer.get("outcome") not in ("corrected", "still", "kept"):
         return ""
     stories = pending.get("stories") if isinstance(pending.get("stories"), dict) else {}
@@ -1399,7 +1509,7 @@ def main():
         finish(data)
         return
     if event == "UserPromptSubmit":
-        if NOTICE.match(str(data.get("prompt") or "")):
+        if NOTICE.match(str(data.get("prompt") or "")) or SPOKEN.match(str(data.get("prompt") or "")):
             return          # Claude Code's own notice (a background task finished…), not the person asking something
         root = repo_root(data)
         try:
@@ -1493,7 +1603,7 @@ def main():
     # New code, or a file no lesson is about: the lessons about other files whose code words it uses. Before this, a new
     # file got nothing, and new code repeated known mistakes (memory-engine evaluation, Dec 2026: writing
     # app/deploy_bursts.py and app/github_redeliver.py showed no lesson).
-    related = elsewhere(files, text, written) if written and not rels else []
+    related = elsewhere(files, text, written, root) if written and not rels else []
     wrote_code = code_written(tool, patch, command, written, root, cwd)
     try:   # what this session changed, for the check before it finishes (finish)
         note_done(session, root, wrote_code)
@@ -1544,7 +1654,11 @@ def main():
                   for h in ((strong_hits(l, text, root, count, own, spread_cache) if l.get("keys") else ["(any)"]),) if h}
         if not strong:
             quiet = [r for r in rels if r not in noted and r not in seen_files]
-            pick = [l for l in pick if score(l, text) > 0]
+        # A write shows only the lessons its change matches, paused or not: the rest of the three used to be filled
+        # with the file's most severe lessons, so one real match brought two that had nothing to do with the change
+        # (changing NO_SUCCESS_GRACE_MIN paused with a lesson about auto-linking repos and one about GitHub
+        # membership). They are still counted in the "N more" line.
+        pick = [l for l in pick if score(l, text) > 0 or l.get("id") in strong]
     listed = []
     if kind == "read" and first_look and pick:
         # A read has no change to match, so the few above are just the most severe. The file's other lessons go in one
@@ -1675,13 +1789,19 @@ def elsewhere_line(l):
             ". Don't change those unasked: when you're done, tell the person and ask whether to fix them too."]
 
 
-def elsewhere(files, text, written):
-    """Lessons about other files whose code words (`keys`) the new code uses, best match first, then the most severe.
-    Only for production code: tests, docs and the agents' own files get none (NOT_CODE)."""
+def elsewhere(files, text, written, root=None, cache=None):
+    """Lessons about other files that the new code is tied to: it holds one of the lesson's specific code words
+    (`strong_hits`: long, code-shaped, in few lessons and few code files), or it uses any of its code words in a file
+    in the same folder as one of the lesson's own files. Closest first (most specific words, then most words), then the
+    most severe. Only for production code: tests, docs and the agents' own files get none (NOT_CODE).
+    Any code word used to be enough: on SigNoz (Dec 18, 2026, the hook replayed on 120 real pull requests) new files
+    got 244 lessons on 73 changes, tied by words every Go or TypeScript file has (`required`, `omitempty`, `String`,
+    `onClick`), and two blind reviewers found 4 of a sampled 30 relevant."""
     if not text or not any(not NOT_CODE.search(r) for r in written):
         return []
     order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
-    found, at = {}, {}
+    cache = {} if cache is None else cache
+    lessons, at, holders = {}, {}, {}
     for path, ls in files.items():
         if path == "*":
             continue                  # the team's code-word rules: already matched against every change (`wide`)
@@ -1690,14 +1810,27 @@ def elsewhere(files, text, written):
                 continue
             i = l.get("id")
             at.setdefault(i, []).append(path)
-            if i not in found:
-                n = score(l, text)
-                found[i] = (-n, order.get(l.get("severity"), 4), len(found), l) if n else None
+            if i not in lessons:
+                lessons[i] = l
+                for k in set(l.get("keys") or []):
+                    holders.setdefault(k, set()).add(i)
+    count = {k: len(v) for k, v in holders.items()}
+    own = {os.path.splitext(os.path.basename(r.rstrip("/")))[0] for r in written}
+    folders = {os.path.dirname(r.rstrip("/")) for r in written if not NOT_CODE.search(r)}
+    found = []
+    for n_seen, (i, l) in enumerate(lessons.items()):
+        n = score(l, text)
+        if not n:
+            continue
+        hits = strong_hits(l, text, root, count, own, cache) if root else [k for k in l.get("keys") or []]
+        near = any(os.path.dirname(p.rstrip("/")) in folders for p in at[i])
+        if hits or near:
+            found.append(((-len(hits), -n, order.get(l.get("severity"), 4), n_seen), i, l))
     out = []
-    for i, hit in sorted(((i, h) for i, h in found.items() if h), key=lambda x: x[1][:3]):
-        words = [str(k).strip("/").split(".")[0] for k in hit[3].get("keys") or [] if str(k).strip("/") in text]
+    for _, i, l in sorted(found, key=lambda x: x[0]):
+        words = [str(k).strip("/").split(".")[0] for k in l.get("keys") or [] if str(k).strip("/") in text]
         about = next((p for p in at[i] if any(w and w in p for w in words)), at[i][0])   # the file it names, if any
-        out.append(dict(hit[3], about=about))
+        out.append(dict(l, about=about))
     return out
 
 
@@ -1730,17 +1863,28 @@ def facts_when():
     return f"over the 7 days to {FACTS_AS_OF}" if FACTS_AS_OF else "over the last week"
 
 
+def edit_delta(old, new):
+    """The lines an edit really changes: those of `old` that `new` no longer has, and those of `new` that `old` didn't.
+    The unchanged lines an agent quotes around its change to place it aren't the change."""
+    a, b = str(old or "").splitlines(), str(new or "").splitlines()
+    had, has = {x.strip() for x in a}, {x.strip() for x in b}
+    return [x for x in a if x.strip() not in has] + [x for x in b if x.strip() not in had]
+
+
 def changed_text(tool, args, command):
-    """What the agent is about to write (or run), to match lessons' code words against."""
+    """What the agent is about to write (or run), to match lessons' code words against: for an edit, the code lines it
+    really changes. Not the unchanged lines quoted around them, and not comments: changing a comment that names a
+    lesson's function paused the edit with that lesson, and the lines quoted for context matched lessons about code
+    the edit left alone (a review of the hook, Dec 18, 2026)."""
     if tool == "Edit":
-        return f"{args.get('old_string') or ''}\n{args.get('new_string') or ''}"
+        return "\n".join(code_lines(edit_delta(args.get("old_string"), args.get("new_string"))))
     if tool == "MultiEdit":
-        return "\n".join(f"{e.get('old_string') or ''}\n{e.get('new_string') or ''}" for e in args.get("edits") or []
-                         if isinstance(e, dict))
+        return "\n".join(ln for e in args.get("edits") or [] if isinstance(e, dict)
+                         for ln in code_lines(edit_delta(e.get("old_string"), e.get("new_string"))))
     if tool == "Write":
-        return str(args.get("content") or "")
+        return "\n".join(code_lines(str(args.get("content") or "").splitlines()))
     if tool == "NotebookEdit":
-        return str(args.get("new_source") or "")
+        return "\n".join(code_lines(str(args.get("new_source") or "").splitlines()))
     return re.sub(r"\S*\.codela/\S*", " ", command or "")   # Codela's own files name lessons, not code
 
 
