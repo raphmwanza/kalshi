@@ -386,7 +386,10 @@ NOTICE = re.compile(r"^\s*<(?:task-notification|system-reminder|local-command-[a
 # A record of what was said aloud on a voice call beside the session (the Claude app's voice mode): the assistant's own
 # spoken replies, not a request. Briefed as one, its words picked the lessons: 6 of the owner's 15 briefings on Dec 18,
 # 2026 matched what the voice assistant had said ("pull request checks", "fix check"), not what the person asked.
-SPOKEN = re.compile(r"^\s*(?:<voice-call-talk\b|\[Latest talk,|What follows was passed in\b[^\n]{0,120}voice call)")
+# The record opens "[Latest talk, last line …" or, when the call was a while ago, "[Earlier talk, last line …": the second
+# form wasn't known, and 7 of the owner's 31 records (Dec 18-19, 2026) began with it and were briefed as requests.
+SPOKEN = re.compile(r"^\s*(?:<voice-call-talk\b|\[[A-Z][a-z]+ talk, last line\b|"
+                    r"What follows was passed in\b[^\n]{0,120}voice call)")
 
 
 def brief(data, root, anchors, live=None, told=None):
@@ -1674,16 +1677,20 @@ def main():
     if pick:
         seen_files.update(rels)
     noted.update(quiet)
-    seen.update(l.get("id") for l in pick + related)
+    # Tied to the new code only by sharing a folder and an ordinary word: background, one line each. Listed, not
+    # seen, and never "related", so the check before finishing doesn't ask about them (Polar, Dec 19, 2026: 17 such
+    # lessons, 3 relevant, yet the only tie to the real repeats found at new files).
+    nearby = [l for l in related if l.get("nearby")]
+    seen.update(l.get("id") for l in pick + [l for l in related if not l.get("nearby")])
     seen_facts.update(new_facts)
-    listed_before.update(l.get("id") for l in listed)
+    listed_before.update(l.get("id") for l in listed + nearby)
     with open(state_path, "w", encoding="utf-8") as f:
         json.dump({"files": sorted(seen_files), "lessons": sorted(i for i in seen if i),
                    "listed": sorted(i for i in listed_before if i), "facts": sorted(seen_facts),
                    "noted": sorted(noted), "spread": spread_cache}, f)
     if related:   # lessons about other files, shown because the code written uses what they're about
         try:
-            note_done(session, related=[l.get("id") for l in related if l.get("id")])
+            note_done(session, related=[l.get("id") for l in related if l.get("id") and not l.get("nearby")])
         except Exception:
             pass
     if quiet and not pick and not related and not new_facts:   # lessons about the file, none about this change
@@ -1817,7 +1824,7 @@ def elsewhere(files, text, written, root=None, cache=None):
     count = {k: len(v) for k, v in holders.items()}
     own = {os.path.splitext(os.path.basename(r.rstrip("/")))[0] for r in written}
     folders = {os.path.dirname(r.rstrip("/")) for r in written if not NOT_CODE.search(r)}
-    found = []
+    found, hits_of = [], {}
     for n_seen, (i, l) in enumerate(lessons.items()):
         n = score(l, text)
         if not n:
@@ -1825,27 +1832,41 @@ def elsewhere(files, text, written, root=None, cache=None):
         hits = strong_hits(l, text, root, count, own, cache) if root else [k for k in l.get("keys") or []]
         near = any(os.path.dirname(p.rstrip("/")) in folders for p in at[i])
         if hits or near:
+            hits_of[i] = hits
             found.append(((-len(hits), -n, order.get(l.get("severity"), 4), n_seen), i, l))
     out = []
     for _, i, l in sorted(found, key=lambda x: x[0]):
         words = [str(k).strip("/").split(".")[0] for k in l.get("keys") or [] if str(k).strip("/") in text]
         about = next((p for p in at[i] if any(w and w in p for w in words)), at[i][0])   # the file it names, if any
-        out.append(dict(l, about=about))
+        out.append(dict(l, about=about, nearby=not hits_of[i]))
     return out
 
 
 def related_text(related, written):
+    """Lessons about other files for new code: the ones the code is tied to by a specific code word in full, to check
+    against; the ones tied only by the lesson's folder and an ordinary word after them, one line each, as background."""
     where = "this file" if len(written) == 1 else "these files"
-    if any(l.get("imported") for l in related):
-        head = (f"Codela: no lesson is about {where} yet, but your change uses code that your team's rules and "
-                "Codela's lessons about other files in this repo are about. Check it against them, and open the file "
-                "each one points to for the details:")
-    else:
-        head = (f"Codela: no lesson is about {where} yet, but your change uses code that these production lessons "
-                "about other files in this repo are about. Check it against them, and open a lesson's file for the "
-                "evidence and ways to fix it:")
-    return "\n".join([head] + [f"- [{l.get('severity', '')}] {l.get('summary', '')} → {l.get('file', '')} (about "
-                               f"{l.get('about', '')})" for l in related])
+    close = [l for l in related if not l.get("nearby")]
+    nearby = [l for l in related if l.get("nearby")]
+    out = []
+    if close:
+        if any(l.get("imported") for l in close):
+            out.append(f"Codela: no lesson is about {where} yet, but your change uses code that your team's rules and "
+                       "Codela's lessons about other files in this repo are about. Check it against them, and open the "
+                       "file each one points to for the details:")
+        else:
+            out.append(f"Codela: no lesson is about {where} yet, but your change uses code that these production "
+                       "lessons about other files in this repo are about. Check it against them, and open a lesson's "
+                       "file for the evidence and ways to fix it:")
+        out += [f"- [{l.get('severity', '')}] {l.get('summary', '')} → {l.get('file', '')} (about {l.get('about', '')})"
+                for l in close]
+    if nearby:
+        out.append(("Codela, for background" if not close else "For background") + f": {_n(len(nearby), 'lesson')} "
+                   f"about other files in this folder name{'s' if len(nearby) == 1 else ''} something your change "
+                   "also uses. " + ("It" if len(nearby) == 1 else "They") + " may not apply here; open one only if "
+                   "your change does what it describes:")
+        out += [f"- {short(l.get('summary', ''))} → {l.get('file', '')} (about {l.get('about', '')})" for l in nearby]
+    return "\n".join(out)
 
 
 def facts_text(rels, facts):
