@@ -1,0 +1,50 @@
+{
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "^(read_file|write_file|replace|run_shell_command)$",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "codela",
+            "command": "python3 $GEMINI_PROJECT_DIR/.codela/before_edit.py"
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": "^(read_file|write_file|replace|run_shell_command)$",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "codela",
+            "command": "python3 $GEMINI_PROJECT_DIR/.codela/before_edit.py"
+          }
+        ]
+      }
+    ],
+    "BeforeAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "codela",
+            "command": "python3 $GEMINI_PROJECT_DIR/.codela/before_edit.py"
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "codela",
+            "command": "python3 $GEMINI_PROJECT_DIR/.codela/before_edit.py"
+          }
+        ]
+      }
+    ]
+  }
+}
