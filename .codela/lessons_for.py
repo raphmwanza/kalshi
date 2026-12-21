@@ -41,7 +41,7 @@ LIVE = ("For live numbers on any file, sign in to Codela's production_facts tool
 # Production code, for --diff: not tests, docs, or the agents' and Codela's own files (as in before_edit.py).
 CODE_EXT = re.compile(r"\.(?:py|pyi|ipynb|ts|tsx|js|jsx|mjs|cjs|vue|svelte|go|rb|java|kt|kts|scala|rs|php|cs|swift|c|h|cc|"
                       r"cpp|hpp|m|mm|ex|exs|erl|clj|dart|lua|sql)$", re.I)
-NOT_CODE = re.compile(r"(?:^|/)(?:\.codela|\.claude|\.codex|\.agents|\.cursor|\.github|docs?|tests?|__tests__|spec|evals?|examples?)/"
+NOT_CODE = re.compile(r"(?:^|/)(?:\.codela|\.claude|\.codex|\.gemini|\.agents|\.cursor|\.github|docs?|tests?|__tests__|spec|evals?|examples?)/"
                       r"|(?:^|/)test_[^/]*$|_test\.[a-z]+$|\.(?:test|spec)\.[a-z]+$|\.(?:md|mdx|rst)$", re.I)
 
 

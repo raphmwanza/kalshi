@@ -47,6 +47,8 @@ an edit paused and why, and when Claude finishes a request, what Codela did on i
 asked, production numbers), only when there's more than the briefing already said. Counted from this session's own
 state, never guessed; never "prevented" or "followed". Nothing when Codela did nothing. Codex gets no such line (its
 hook format isn't Claude Code's).
+Gemini CLI runs it too (.gemini/settings.json: BeforeTool, AfterTool, BeforeAgent, AfterAgent), with the same lessons,
+pauses and questions, and the person sees the same lines.
 It tells Codela which lessons were shown (lesson ids only), so the dashboard can count them, with the repo's write-only
 report token from anchors.json (it can only count; CODELA_KEY works too). Standard library only; any problem: it does
 nothing.
@@ -65,7 +67,14 @@ import time
 API = "https://api.usecodela.com/api/agent-events"
 REPORT = ""          # the repo's report token, read from anchors.json (counts lessons, reads its open problems)
 SESSION = ""         # this Claude Code / Codex session, for what the person is told Codela did (tally)
-CLAUDE = bool(os.environ.get("CLAUDE_PROJECT_DIR"))   # Claude Code sets it for hooks; Codex doesn't
+CLAUDE = bool(os.environ.get("CLAUDE_PROJECT_DIR"))   # Claude Code sets it for hooks (Gemini CLI too); Codex doesn't
+AGENT = "Claude"     # who the person's lines name; "Gemini" when Gemini CLI runs this (from_gemini)
+# Gemini CLI's names for the same moments and tools (.gemini/settings.json; read from its 0.74 package). It takes added
+# context only after a tool ran, so what a read or an edit brings up is worked out before it (BeforeTool, where an edit
+# can still be paused), kept, and handed over at the next AfterTool (`emit`, `hand_over`).
+GEMINI_EVENTS = {"BeforeTool": "PreToolUse", "BeforeAgent": "UserPromptSubmit", "AfterAgent": "Stop"}
+GEMINI_TOOLS = {"read_file": "Read", "write_file": "Write", "replace": "Edit", "run_shell_command": "Bash"}
+GEMINI_FILES = "--- Content from referenced files ---"   # after it: the text of files the person named with @, not their words
 FACTS_AS_OF = ""     # the day the production facts' week ends ("Dec 9"), read from anchors.json
 SHOW_AT_ONCE = 3
 # When a file is first read, its other lessons are listed one short line each (at most LIST_AT_MOST lessons in all,
@@ -97,7 +106,7 @@ TOOLS_EDIT = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # Not production code: tests, docs, evals, examples, and the agents' and Codela's own files (the folders of Codela's
 # `lesson_prs.is_non_runtime_file`). New code there gets no lessons from elsewhere (it would also use up the
 # once-per-session showing before the real code is written), and it is never part of the change the finish check judges.
-NOT_CODE = re.compile(r"(?:^|/)(?:\.codela|\.claude|\.codex|\.agents|\.cursor|\.github|docs?|tests?|__tests__|spec|evals?|examples?)/"
+NOT_CODE = re.compile(r"(?:^|/)(?:\.codela|\.claude|\.codex|\.gemini|\.agents|\.cursor|\.github|docs?|tests?|__tests__|spec|evals?|examples?)/"
                       r"|(?:^|/)test_[^/]*$|_test\.[a-z]+$|\.(?:test|spec)\.[a-z]+$|\.(?:md|mdx|rst)$", re.I)
 # A shell command that may change a file it names: redirection, in-place editors, copies and moves, scripts.
 WRITES = re.compile(r">|\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\b(cp|mv|dd|truncate|patch|ed|ex)\b|"
@@ -135,7 +144,7 @@ CODE_PATH = re.compile(rf"(?<![\w./~-])((?:\.{{0,2}}/)?[\w./-]*\w\.(?:{_EXT}))(?
 
 def repo_root(data):
     """Claude Code says where the project is; Codex gives the working directory, which may be a folder inside it."""
-    if os.environ.get("CLAUDE_PROJECT_DIR"):
+    if os.environ.get("CLAUDE_PROJECT_DIR") and AGENT != "Gemini":   # Gemini's is only the folder it was started in
         return os.environ["CLAUDE_PROJECT_DIR"]
     start = d = os.path.abspath(data.get("cwd") or os.getcwd())
     while True:
@@ -475,10 +484,9 @@ def brief(data, root, anchors, live=None, told=None):
                ([f"production numbers for {_n(len(lines_facts), 'page')}"] if lines_facts else []) + \
                ([_n(len(told or []) or 1, "open production problem")] if live else []) + \
                (["how the latest changes did in production"] if recent_line else [])
-        reply["systemMessage"] = "Codela gave Claude " + (", ".join(bits[:-1]) + " and " + bits[-1] if len(bits) > 1
+        reply["systemMessage"] = f"Codela gave {AGENT} " + (", ".join(bits[:-1]) + " and " + bits[-1] if len(bits) > 1
                                                           else bits[0]) + " for this request."
-    sys.stdout.write(json.dumps(reply))
-    sys.stdout.flush()
+    emit(reply)
     tell_codela([l.get("id") for l in pick if l.get("id")], "brief", sorted(set(fact_files)), told)
 
 
@@ -612,7 +620,7 @@ def summary_line(session):
         return ""
     parts = []
     if lessons:
-        parts.append(f"{_n(len(lessons), 'production lesson')} shown to Claude")
+        parts.append(f"{_n(len(lessons), 'production lesson')} shown to {AGENT}")
     if paused:
         parts.append(f"{_n(len(paused), 'edit')} paused for a check ({', '.join(paused[:3])}"
                      f"{'…' if len(paused) > 3 else ''})")
@@ -820,8 +828,7 @@ def said(session, data=None, first=""):
         pass
     line = "\n".join(x for x in (first, line, fix) if x) if CLAUDE else ""
     if line:
-        sys.stdout.write(json.dumps({"systemMessage": line}))
-        sys.stdout.flush()
+        emit({"systemMessage": line})
 
 
 # A Codela fix task named in the person's request or opened by the agent: its file, its `Codela-fix:` line, the short
@@ -939,6 +946,8 @@ def _k(n):
 def fix_usage(session, data):
     """When this request worked on a Codela fix task and changed production code: the tokens it used (tokens_since),
     reported to Codela with the task id (numbers only, never the conversation), and one line for the person."""
+    if AGENT == "Gemini":
+        return ""                       # its transcript isn't Claude Code's: never guess what a fix used
     state = read_state(done_path(session))
     fixes = [i for i in state.get("fixes") or [] if re.fullmatch(r"[0-9a-f]{8}", str(i))]
     if not fixes:
@@ -1169,8 +1178,7 @@ def ask_checks(path, state, asked, pick, report, head, notice=""):
     out = {"decision": "block", "reason": "\n".join(lines)}
     if notice and CLAUDE:
         out["systemMessage"] = notice
-    sys.stdout.write(json.dumps(out))
-    sys.stdout.flush()
+    emit(out)
     REPORT = report
     tell_codela([l["id"] for l in pick], "check")
 
@@ -1307,8 +1315,8 @@ def timeline(pick):
     if not lines:
         return ""
     one = len(lines) == 1
-    return ("Codela · Claude's change may repeat " + ("a past mistake" if one else f"{len(lines)} past mistakes")
-            + " in this repo:\n" + "\n".join(lines) + "\n  Codela asked Claude to check its change before finishing.")
+    return (f"Codela · {AGENT}'s change may repeat " + ("a past mistake" if one else f"{len(lines)} past mistakes")
+            + " in this repo:\n" + "\n".join(lines) + f"\n  Codela asked {AGENT} to check its change before finishing.")
 
 
 def recheck(session, data):
@@ -1343,14 +1351,14 @@ def recheck(session, data):
     about = lambda xs: "; ".join(stories[i] for i in xs if stories.get(i))   # noqa: E731
     if answer["outcome"] == "corrected":
         what = about(ids)
-        return ("Codela · Correction verified ✅ Claude changed its code, and Codela's check no longer sees the past "
+        return (f"Codela · Correction verified ✅ {AGENT} changed its code, and Codela's check no longer sees the past "
                 "mistake" + (f" ({what})." if what else "."))
     if answer["outcome"] == "still":
         what = about(still)
-        return ("Codela · Claude changed its code, but Codela's check says it may still repeat the past mistake"
+        return (f"Codela · {AGENT} changed its code, but Codela's check says it may still repeat the past mistake"
                 + (f" ({what})" if what else "") + ". Worth a look before you merge.")
     what = about(ids)
-    return ("Codela · Claude left its code as it was after Codela's question" + (f" ({what})" if what else "")
+    return (f"Codela · {AGENT} left its code as it was after Codela's question" + (f" ({what})" if what else "")
             + ": it judged the past mistake doesn't apply. Worth a look before you merge.")
 
 
@@ -1501,6 +1509,69 @@ def recent_text(recent):
     return "\n".join(lines)
 
 
+def pending_dir(session):
+    """Where what a tool call brought up waits for Gemini CLI's next AfterTool (one file each: it runs reads at once)."""
+    return os.path.join(tempfile.gettempdir(), "codela-gemini-" + hashlib.sha1(session.encode()).hexdigest())
+
+
+def emit(out):
+    """Write the hook's answer, in the words of the agent that runs it (Claude Code's and Codex's, or Gemini CLI's)."""
+    if AGENT == "Gemini":
+        said_to = out.pop("hookSpecificOutput", None) or {}
+        if said_to.get("permissionDecision") == "deny":
+            out.update(decision="deny", reason=said_to.get("permissionDecisionReason", ""))
+        elif said_to.get("hookEventName") == "UserPromptSubmit":
+            out["hookSpecificOutput"] = {"hookEventName": "BeforeAgent",
+                                         "additionalContext": said_to.get("additionalContext", "")}
+        elif said_to.get("additionalContext"):
+            os.makedirs(pending_dir(SESSION), exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=f"{time.time():.6f}-", suffix=".tmp", dir=pending_dir(SESSION))
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(said_to["additionalContext"])
+            os.rename(tmp, tmp[:-4] + ".txt")      # whole or not there: another call may be handing over right now
+        if not out:
+            return
+    sys.stdout.write(json.dumps(out))
+    sys.stdout.flush()
+
+
+def hand_over(session):
+    """Gemini CLI, after a tool ran: what the calls before it brought up, once each."""
+    folder, texts = pending_dir(session), []
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        if not name.endswith(".txt"):
+            continue
+        mine = os.path.join(folder, name[:-4] + f".{os.getpid()}")
+        try:
+            os.rename(os.path.join(folder, name), mine)   # taken by this call: never handed over twice
+            with open(mine, encoding="utf-8") as f:
+                texts.append(f.read())
+            os.remove(mine)
+        except OSError:
+            continue
+    if texts:
+        sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "AfterTool",
+                                                            "additionalContext": "\n".join(texts)}}))
+        sys.stdout.flush()
+
+
+def from_gemini(data):
+    """What Gemini CLI sends, as Claude Code would have sent it; None when there's nothing to do. The question the
+    finish check asks comes back from Gemini as if the person had written it: that isn't a new request."""
+    global AGENT
+    AGENT = "Gemini"
+    data = dict(data, hook_event_name=GEMINI_EVENTS[data["hook_event_name"]])
+    if data["hook_event_name"] == "UserPromptSubmit":
+        prompt = str(data.get("prompt") or "").split(GEMINI_FILES, 1)[0]
+        return None if prompt.lstrip().startswith((CHECK_HEAD, ENGINE_HEAD)) else dict(data, prompt=prompt)
+    if data["hook_event_name"] == "PreToolUse":
+        data["tool_name"] = GEMINI_TOOLS.get(data.get("tool_name") or "", "")
+        args = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+        if data["tool_name"] == "Bash" and args.get("dir_path"):   # the folder it runs the command in
+            data["cwd"] = os.path.join(data.get("cwd") or os.getcwd(), str(args["dir_path"]))
+    return data
+
+
 def main():
     global REPORT, FACTS_AS_OF
     started = time.time()
@@ -1508,6 +1579,14 @@ def main():
     event = data.get("hook_event_name") or ""
     global SESSION
     SESSION = str(data.get("session_id") or "")
+    if event == "AfterTool":
+        hand_over(SESSION)
+        return
+    if event in GEMINI_EVENTS:
+        data = from_gemini(data)
+        if data is None:
+            return
+        event = data["hook_event_name"]
     if event == "Stop":
         finish(data)
         return
@@ -1749,12 +1828,11 @@ def main():
                                       "your change against these lessons. Then run it again."}}
         tally(paused=rels)
         if CLAUDE:
-            out["systemMessage"] = (f"Codela paused Claude's edit to {', '.join(rels[:3])} once, so it checks the change "
+            out["systemMessage"] = (f"Codela paused {AGENT}'s edit to {', '.join(rels[:3])} once, so it checks the change "
                                     f"against {_n(len(pick), 'lesson')} from this repo's production history first.")
     else:
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text_out}}
-    sys.stdout.write(json.dumps(out))
-    sys.stdout.flush()
+    emit(out)
     try:
         tell_codela([l.get("id") for l in pick + related + listed if l.get("id")],
                     "paused" if kind == "write" and strong and first_look else "read", new_facts)
@@ -1769,8 +1847,7 @@ def say(text, ids, how, facts, back):
     text = "\n".join(t for t in (text, back_text) if t)
     if not text:
         return
-    sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}))
-    sys.stdout.flush()
+    emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}})
     try:
         tell_codela(ids, how, facts)
     finally:
