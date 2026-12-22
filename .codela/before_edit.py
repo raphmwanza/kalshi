@@ -37,7 +37,7 @@ A file can have many lessons; the hook shows the few (SHOW_AT_ONCE) whose code w
 what's being changed, then the most severe, and says how many more there are. When the agent first reads a file, its
 other lessons follow in one short line each (LIST_AT_MOST in all), since a read has no change to match. A lesson that
 matches a later edit is still shown then in full, even if the file was read earlier. Each lesson is shown once per
-session. Nothing here changes your
+session, and again when Claude Code has summarised the conversation since (shown_state). Nothing here changes your
 code or blocks more than one edit per file.
 A new file (or one no lesson is about) has no lessons of its own, yet new code often repeats a mistake made elsewhere:
 when the agent writes code there, the lessons about other files whose code words it uses (SHOW_RELATED at most) are
@@ -46,9 +46,11 @@ In Claude Code the person sees it too, in one short line, without anything to in
 an edit paused and why, and when Claude finishes a request, what Codela did on it (lessons shown, edits paused, checks
 asked, production numbers), only when there's more than the briefing already said. Counted from this session's own
 state, never guessed; never "prevented" or "followed". Nothing when Codela did nothing. Codex gets no such line (its
-hook format isn't Claude Code's).
+hook format isn't Claude Code's), nor does Antigravity: there the finish check asks the agent to say it (TELL).
 Gemini CLI runs it too (.gemini/settings.json: BeforeTool, AfterTool, BeforeAgent, AfterAgent), with the same lessons,
-pauses and questions, and the person sees the same lines.
+pauses and questions, and the person sees the same lines. OpenCode does through Codela's plugin for it
+(.opencode/plugin/codela.js), which speaks Claude Code's words and says who it is (CODELA_AGENT). Google Antigravity (its
+app, terminal and editor) runs it from .agents/hooks.json (PreInvocation, PreToolUse, Stop).
 It tells Codela which lessons were shown (lesson ids only), so the dashboard can count them, with the repo's write-only
 report token from anchors.json (it can only count; CODELA_KEY works too). Standard library only; any problem: it does
 nothing.
@@ -66,14 +68,26 @@ import time
 
 API = "https://api.usecodela.com/api/agent-events"
 REPORT = ""          # the repo's report token, read from anchors.json (counts lessons, reads its open problems)
+CONVERSATION = ""    # Antigravity: the conversation this is (a helper agent has its own inside the person's, SESSION)
+TRANSCRIPT = ""      # Claude Code's own record of the session (JSON lines), to see when it was summarised (shown_state)
+SUMMARISED = b'"subtype":"compact_boundary"'   # the line it leaves there each time; quoted in other text it's escaped
+LOOK_BACK_BYTES = 1 << 26   # never read more of it than this at once
 SESSION = ""         # this Claude Code / Codex session, for what the person is told Codela did (tally)
-CLAUDE = bool(os.environ.get("CLAUDE_PROJECT_DIR"))   # Claude Code sets it for hooks (Gemini CLI too); Codex doesn't
-AGENT = "Claude"     # who the person's lines name; "Gemini" when Gemini CLI runs this (from_gemini)
+PLUGIN = os.environ.get("CODELA_AGENT", "")   # "OpenCode": Codela's plugin for it runs this (.opencode/plugin/codela.js)
+CLAUDE = bool(PLUGIN or os.environ.get("CLAUDE_PROJECT_DIR"))   # the person can be told: Claude Code (it sets this for
+#                                                                 hooks), Gemini CLI (it sets it too), OpenCode; not Codex
+AGENT = PLUGIN or "Claude"     # who the person's lines name; "Gemini" / "Antigravity" when they run this
 # Gemini CLI's names for the same moments and tools (.gemini/settings.json; read from its 0.74 package). It takes added
 # context only after a tool ran, so what a read or an edit brings up is worked out before it (BeforeTool, where an edit
 # can still be paused), kept, and handed over at the next AfterTool (`emit`, `hand_over`).
 GEMINI_EVENTS = {"BeforeTool": "PreToolUse", "BeforeAgent": "UserPromptSubmit", "AfterAgent": "Stop"}
 GEMINI_TOOLS = {"read_file": "Read", "write_file": "Write", "replace": "Edit", "run_shell_command": "Bash"}
+# Google Antigravity's (.agents/hooks.json; its docs, and its real CLI 1.6.1 run against a stand-in model). It takes added
+# context only just before it calls the model (PreInvocation), so that's kept and handed over then, like Gemini CLI's.
+# The second name of each file tool is the one its older versions use.
+ANTIGRAVITY_TOOLS = {"read_file": "Read", "view_file": "Read", "write_file": "Write", "write_to_file": "Write",
+                     "edit_file": "Edit", "replace_file_content": "Edit", "run_command": "Bash"}
+ANSWERED = False     # Antigravity logs an error when a hook prints nothing: `{}` is printed then
 GEMINI_FILES = "--- Content from referenced files ---"   # after it: the text of files the person named with @, not their words
 FACTS_AS_OF = ""     # the day the production facts' week ends ("Dec 9"), read from anchors.json
 SHOW_AT_ONCE = 3
@@ -106,7 +120,7 @@ TOOLS_EDIT = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # Not production code: tests, docs, evals, examples, and the agents' and Codela's own files (the folders of Codela's
 # `lesson_prs.is_non_runtime_file`). New code there gets no lessons from elsewhere (it would also use up the
 # once-per-session showing before the real code is written), and it is never part of the change the finish check judges.
-NOT_CODE = re.compile(r"(?:^|/)(?:\.codela|\.claude|\.codex|\.gemini|\.agents|\.cursor|\.github|docs?|tests?|__tests__|spec|evals?|examples?)/"
+NOT_CODE = re.compile(r"(?:^|/)(?:\.codela|\.claude|\.codex|\.gemini|\.opencode|\.agents|\.cursor|\.github|docs?|tests?|__tests__|spec|evals?|examples?)/"
                       r"|(?:^|/)test_[^/]*$|_test\.[a-z]+$|\.(?:test|spec)\.[a-z]+$|\.(?:md|mdx|rst)$", re.I)
 # A shell command that may change a file it names: redirection, in-place editors, copies and moves, scripts.
 WRITES = re.compile(r">|\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\b(cp|mv|dd|truncate|patch|ed|ex)\b|"
@@ -144,7 +158,7 @@ CODE_PATH = re.compile(rf"(?<![\w./~-])((?:\.{{0,2}}/)?[\w./-]*\w\.(?:{_EXT}))(?
 
 def repo_root(data):
     """Claude Code says where the project is; Codex gives the working directory, which may be a folder inside it."""
-    if os.environ.get("CLAUDE_PROJECT_DIR") and AGENT != "Gemini":   # Gemini's is only the folder it was started in
+    if os.environ.get("CLAUDE_PROJECT_DIR") and AGENT not in ("Gemini", "Antigravity"):   # Gemini's is only where it was started
         return os.environ["CLAUDE_PROJECT_DIR"]
     start = d = os.path.abspath(data.get("cwd") or os.getcwd())
     while True:
@@ -410,11 +424,7 @@ def brief(data, root, anchors, live=None, told=None):
     session = str(data.get("session_id") or "")
     state_path = os.path.join(tempfile.gettempdir(),
                               "codela-brief-" + hashlib.sha1(f"{session}:{root}".encode()).hexdigest())
-    try:
-        with open(state_path, encoding="utf-8") as f:
-            state = json.load(f)
-    except Exception:
-        state = {}
+    state = shown_state(state_path)
     seen, seen_facts = set(state.get("lessons") or []), set(state.get("facts") or [])
     asked, seq = words_of(prompt), phrase_words(prompt)
     named = named_files(prompt, files, root)
@@ -477,7 +487,8 @@ def brief(data, root, anchors, live=None, told=None):
                    # briefed in this order, and which were recalled at a first code write (recall)
                    "order": order + [l["id"] for l in pick if l.get("id") and l["id"] not in order],
                    "current": [l["id"] for l in pick if l.get("id")],   # this request's (new_request clears it)
-                   "recalled": [i for i in state.get("recalled") or [] if isinstance(i, str)]}, f)
+                   "recalled": [i for i in state.get("recalled") or [] if isinstance(i, str)],
+                   "upto": state.get("upto")}, f)
     reply = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "\n".join(out)}}
     if CLAUDE:
         bits = ([_n(len(pick), "production lesson")] if pick else []) + \
@@ -537,18 +548,12 @@ def recall(session, roots, anchors, wrote_code, shown_now):
     for root in roots:
         path = os.path.join(tempfile.gettempdir(),
                             "codela-brief-" + hashlib.sha1(f"{session}:{root}".encode()).hexdigest())
-        try:
-            with open(path, encoding="utf-8") as f:
-                state = json.load(f)
-        except Exception:
+        if not os.path.exists(path):
             continue
-        done = set(state.get("recalled") or [])
-        try:   # shown in full by a read or an edit in this copy of the repo
-            with open(os.path.join(tempfile.gettempdir(), "codela-" + hashlib.sha1(
-                    f"{session}:{roots[0]}".encode()).hexdigest()), encoding="utf-8") as f:
-                done |= set(json.load(f).get("lessons") or [])
-        except Exception:
-            pass
+        state = shown_state(path)
+        # shown in full by a read or an edit in this copy of the repo
+        done = set(state.get("recalled") or []) | set(shown_state(os.path.join(tempfile.gettempdir(), "codela-" + hashlib.sha1(
+            f"{session}:{roots[0]}".encode()).hexdigest())).get("lessons") or [])
         order = [i for i in state.get("current") or [] if isinstance(i, str)]   # this request's briefing only
         kinds = lesson_kinds(anchors.get("files"))
         # only at a write of the kind of code the lesson is about; the others wait for one (never marked recalled)
@@ -642,6 +647,41 @@ def read_state(path):
         return state if isinstance(state, dict) else {}
     except Exception:
         return {}
+
+
+def shown_state(path):
+    """What this session was already shown (the edit reminder's or the briefing's state). When Claude Code has since
+    summarised the conversation to make room, the agent no longer has those lessons in front of it, so they count as
+    listed, not seen: a change that matches one shows it in full again, and nothing else does (never a second pause for
+    a file it already knows). The briefing may name them again too. `upto`: how much of the transcript was looked at."""
+    state = read_state(path)
+    if not TRANSCRIPT:
+        return state
+    try:
+        size = os.path.getsize(TRANSCRIPT)
+        start = state.get("upto") if isinstance(state.get("upto"), int) and state["upto"] <= size else 0
+        start = max(start, size - LOOK_BACK_BYTES)
+        known, state["upto"] = len(state) > 0, size
+        if not known or start >= size:
+            return state
+        found, tail = False, b""
+        with open(TRANSCRIPT, "rb") as f:
+            f.seek(max(0, start - len(SUMMARISED) + 1))
+            while not found:
+                block = f.read(1 << 23)
+                if not block:
+                    break
+                found = SUMMARISED in tail + block
+                tail = block[-len(SUMMARISED):]
+        if found:
+            state["listed"] = sorted(set(state.get("listed") or []) | set(state.get("lessons") or []))
+            state["lessons"], state["recalled"] = [], []
+        if found or size - start > 1 << 22:   # kept, so the same stretch isn't read again at every edit
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(state, f)
+    except OSError:
+        pass
+    return state
 
 
 def new_request(session, roots):
@@ -946,8 +986,8 @@ def _k(n):
 def fix_usage(session, data):
     """When this request worked on a Codela fix task and changed production code: the tokens it used (tokens_since),
     reported to Codela with the task id (numbers only, never the conversation), and one line for the person."""
-    if AGENT == "Gemini":
-        return ""                       # its transcript isn't Claude Code's: never guess what a fix used
+    if AGENT != "Claude":
+        return ""                       # no transcript in Claude Code's format: never guess what a fix used
     state = read_state(done_path(session))
     fixes = [i for i in state.get("fixes") or [] if re.fullmatch(r"[0-9a-f]{8}", str(i))]
     if not fixes:
@@ -1157,6 +1197,11 @@ CHECK_HEAD = ("Codela: before you finish, check your change against these lesson
 ENGINE_HEAD = ("Codela: before you finish, check your change against these lessons from this repo's production history: "
             "Codela's check of your change says it may repeat them. Answer each from your diff; if any answer is no, fix "
             "it first (one that isn't about your change: say so in a line and finish):")
+# Codex and Antigravity show the person nothing of Codela's own, so there the agent is asked to say it. Only with the
+# questions, so the line stands for a check that was really asked for.
+TELL = ('If any of them was about your change, end your reply with one short line for the person, starting with "Codela:": '
+        "that you checked this change against {n} from this repo, and what you found or fixed. Say only what you did. If "
+        "none was about it, leave that line out.")
 FINISH_API = "https://api.usecodela.com/api/agent/finish-check"
 FINISH_TIMEOUT = 10        # Codela answers in about a second; the person is waiting for Claude to finish
 FINISH_WAIT = 30           # ...unless its screen flagged something: then it confirms it first, and the hook asks again
@@ -1175,6 +1220,8 @@ def ask_checks(path, state, asked, pick, report, head, notice=""):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(state, f)
     lines = [head] + [f"{i}. {' '.join(l['check'].split())[:300]} → {l.get('file', '')}" for i, l in enumerate(pick, 1)]
+    if not CLAUDE:
+        lines.append(TELL.format(n=_n(len(pick), "production lesson")))
     out = {"decision": "block", "reason": "\n".join(lines)}
     if notice and CLAUDE:
         out["systemMessage"] = notice
@@ -1510,33 +1557,21 @@ def recent_text(recent):
 
 
 def pending_dir(session):
-    """Where what a tool call brought up waits for Gemini CLI's next AfterTool (one file each: it runs reads at once)."""
-    return os.path.join(tempfile.gettempdir(), "codela-gemini-" + hashlib.sha1(session.encode()).hexdigest())
+    """Where what a tool call brought up waits for the moment the agent takes added context: Gemini CLI's next AfterTool,
+    Antigravity's next PreInvocation (one file each: tools run at once)."""
+    return os.path.join(tempfile.gettempdir(), "codela-pending-" + hashlib.sha1(session.encode()).hexdigest())
 
 
-def emit(out):
-    """Write the hook's answer, in the words of the agent that runs it (Claude Code's and Codex's, or Gemini CLI's)."""
-    if AGENT == "Gemini":
-        said_to = out.pop("hookSpecificOutput", None) or {}
-        if said_to.get("permissionDecision") == "deny":
-            out.update(decision="deny", reason=said_to.get("permissionDecisionReason", ""))
-        elif said_to.get("hookEventName") == "UserPromptSubmit":
-            out["hookSpecificOutput"] = {"hookEventName": "BeforeAgent",
-                                         "additionalContext": said_to.get("additionalContext", "")}
-        elif said_to.get("additionalContext"):
-            os.makedirs(pending_dir(SESSION), exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=f"{time.time():.6f}-", suffix=".tmp", dir=pending_dir(SESSION))
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(said_to["additionalContext"])
-            os.rename(tmp, tmp[:-4] + ".txt")      # whole or not there: another call may be handing over right now
-        if not out:
-            return
-    sys.stdout.write(json.dumps(out))
-    sys.stdout.flush()
+def keep(session, text):
+    os.makedirs(pending_dir(session), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f"{time.time():.6f}-", suffix=".tmp", dir=pending_dir(session))
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.rename(tmp, tmp[:-4] + ".txt")      # whole or not there: another call may be handing over right now
 
 
-def hand_over(session):
-    """Gemini CLI, after a tool ran: what the calls before it brought up, once each."""
+def take(session):
+    """What was kept, in order, each once."""
     folder, texts = pending_dir(session), []
     for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
         if not name.endswith(".txt"):
@@ -1549,21 +1584,100 @@ def hand_over(session):
             os.remove(mine)
         except OSError:
             continue
+    return texts
+
+
+def emit(out):
+    """Write the hook's answer, in the words of the agent that runs it (Claude Code's and Codex's, Gemini CLI's or
+    Antigravity's)."""
+    global ANSWERED
+    if AGENT == "Gemini":
+        said_to = out.pop("hookSpecificOutput", None) or {}
+        if said_to.get("permissionDecision") == "deny":
+            out.update(decision="deny", reason=said_to.get("permissionDecisionReason", ""))
+        elif said_to.get("hookEventName") == "UserPromptSubmit":
+            out["hookSpecificOutput"] = {"hookEventName": "BeforeAgent",
+                                         "additionalContext": said_to.get("additionalContext", "")}
+        elif said_to.get("additionalContext"):
+            keep(SESSION, said_to["additionalContext"])
+        if not out:
+            return
+    if AGENT == "Antigravity":
+        said_to = out.get("hookSpecificOutput") or {}
+        if said_to.get("additionalContext"):
+            keep(CONVERSATION, said_to["additionalContext"])
+        if said_to.get("permissionDecision") == "deny":
+            out = {"decision": "deny", "reason": said_to.get("permissionDecisionReason", "")}
+        elif out.get("decision") == "block":
+            out = {"decision": "continue", "reason": out.get("reason", "")}
+        else:
+            return
+    sys.stdout.write(json.dumps(out))
+    sys.stdout.flush()
+    ANSWERED = True
+
+
+def hand_over(session):
+    """Gemini CLI, after a tool ran: what the calls before it brought up, once each."""
+    texts = take(session)
     if texts:
         sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "AfterTool",
                                                             "additionalContext": "\n".join(texts)}}))
         sys.stdout.flush()
 
 
+def inject(conversation):
+    """Antigravity, about to call the model: what the request and the tool calls before it brought up, once each."""
+    global ANSWERED
+    texts = take(conversation)
+    if texts:
+        sys.stdout.write(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(texts)}}]}))
+        sys.stdout.flush()
+        ANSWERED = True
+
+
+def from_antigravity(data):
+    """What Antigravity sends, as Claude Code would have sent it; None when there's nothing for Codela in it."""
+    event = data["hookEventName"]
+    # A helper agent has a conversation of its own inside the person's: one request, but its lessons go to it.
+    helper = bool(data.get("rootConversationId")) and data["rootConversationId"] != data.get("conversationId")
+    out = {"session_id": SESSION, "cwd": data.get("cwd") or os.getcwd(), "hook_event_name": event}
+    if event == "PreInvocation":         # 0: the first model call after the person wrote (not after a Stop's question)
+        if helper or data.get("invocationNum"):
+            return None
+        return dict(out, hook_event_name="UserPromptSubmit", prompt=str(data.get("lastUserInput") or ""))
+    if event == "Stop":                  # never when the person stopped it, or it failed or ran out of quota
+        if helper or data.get("terminationReason") != "NO_TOOL_CALL" or data.get("fullyIdle") is False:
+            return None
+        return dict(out, stop_hook_active=bool(data.get("continuationActive")))
+    call = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
+    tool, args = ANTIGRAVITY_TOOLS.get(call.get("name") or ""), call.get("args")
+    if event != "PreToolUse" or not tool or not isinstance(args, dict):
+        return None
+    arg = lambda *names: next((str(args[n]) for n in names if args.get(n)), "")  # noqa: E731
+    path = re.sub(r"^file://", "", arg("Path", "AbsolutePath", "TargetFile"))
+    if tool == "Bash":
+        if args.get("Cwd"):
+            out["cwd"] = os.path.join(out["cwd"], str(args["Cwd"]))
+        given = {"command": arg("CommandLine")}
+    elif tool == "Write":
+        given = {"file_path": path, "content": arg("Content", "CodeContent")}
+    elif tool == "Edit":
+        given = {"file_path": path, "old_string": arg("Target", "TargetContent"),
+                 "new_string": arg("Replacement", "ReplacementContent")}
+    else:
+        given = {"file_path": path}
+    return dict(out, tool_name=tool, tool_input=given)
+
+
 def from_gemini(data):
-    """What Gemini CLI sends, as Claude Code would have sent it; None when there's nothing to do. The question the
-    finish check asks comes back from Gemini as if the person had written it: that isn't a new request."""
+    """What Gemini CLI sends, as Claude Code would have sent it."""
     global AGENT
     AGENT = "Gemini"
     data = dict(data, hook_event_name=GEMINI_EVENTS[data["hook_event_name"]])
     if data["hook_event_name"] == "UserPromptSubmit":
         prompt = str(data.get("prompt") or "").split(GEMINI_FILES, 1)[0]
-        return None if prompt.lstrip().startswith((CHECK_HEAD, ENGINE_HEAD)) else dict(data, prompt=prompt)
+        return dict(data, prompt=prompt)
     if data["hook_event_name"] == "PreToolUse":
         data["tool_name"] = GEMINI_TOOLS.get(data.get("tool_name") or "", "")
         args = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
@@ -1573,26 +1687,50 @@ def from_gemini(data):
 
 
 def main():
-    global REPORT, FACTS_AS_OF
     started = time.time()
     data = json.load(sys.stdin)
     event = data.get("hook_event_name") or ""
     global SESSION
     SESSION = str(data.get("session_id") or "")
+    if "hookEventName" in data and "conversationId" in data:
+        return antigravity(data, started)
     if event == "AfterTool":
         hand_over(SESSION)
         return
     if event in GEMINI_EVENTS:
         data = from_gemini(data)
-        if data is None:
-            return
-        event = data["hook_event_name"]
+    handle(data, started)
+
+
+def antigravity(data, started):
+    global AGENT, CLAUDE, SESSION, CONVERSATION
+    AGENT, CLAUDE = "Antigravity", False         # no lines for the person: its terminal app never showed one
+    CONVERSATION = str(data.get("conversationId") or "")
+    SESSION = str(data.get("rootConversationId") or CONVERSATION)
+    try:
+        known = from_antigravity(data)
+        if known:
+            handle(known, started)
+    finally:
+        if data["hookEventName"] == "PreInvocation":
+            inject(CONVERSATION)
+        if not ANSWERED:
+            sys.stdout.write("{}")
+
+
+def handle(data, started):
+    """One moment, in Claude Code's words whichever agent it came from."""
+    global REPORT, FACTS_AS_OF, TRANSCRIPT
+    TRANSCRIPT = str(data.get("transcript_path") or "")
+    event = data.get("hook_event_name") or ""
     if event == "Stop":
         finish(data)
         return
     if event == "UserPromptSubmit":
         if NOTICE.match(str(data.get("prompt") or "")) or SPOKEN.match(str(data.get("prompt") or "")):
             return          # Claude Code's own notice (a background task finished…), not the person asking something
+        if str(data.get("prompt") or "").lstrip().startswith((CHECK_HEAD, ENGINE_HEAD)):
+            return          # the finish check's own question, which Gemini CLI and OpenCode send back as a message
         root = repo_root(data)
         try:
             new_request(SESSION, [root])   # the request's start, for the check before it finishes
@@ -1697,11 +1835,7 @@ def main():
     if not rels and not wide and not fact_rels and not related:
         return say("", [], "read", [], recalled())
     state_path = os.path.join(tempfile.gettempdir(), "codela-" + hashlib.sha1(f"{session}:{root}".encode()).hexdigest())
-    try:
-        with open(state_path, encoding="utf-8") as f:
-            state = json.load(f)
-    except Exception:
-        state = {"files": [], "lessons": []}
+    state = shown_state(state_path)
     seen_files, seen = set(state.get("files") or []), set(state.get("lessons") or [])
     listed_before = set(state.get("listed") or [])   # listed in one line on a read: shown in full when a change matches
     seen_facts = set(state.get("facts") or [])
@@ -1766,7 +1900,7 @@ def main():
     with open(state_path, "w", encoding="utf-8") as f:
         json.dump({"files": sorted(seen_files), "lessons": sorted(i for i in seen if i),
                    "listed": sorted(i for i in listed_before if i), "facts": sorted(seen_facts),
-                   "noted": sorted(noted), "spread": spread_cache}, f)
+                   "noted": sorted(noted), "spread": spread_cache, "upto": state.get("upto")}, f)
     if related:   # lessons about other files, shown because the code written uses what they're about
         try:
             note_done(session, related=[l.get("id") for l in related if l.get("id") and not l.get("nearby")])
