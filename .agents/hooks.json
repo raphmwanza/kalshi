@@ -1,0 +1,28 @@
+{
+  "codela": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ../.codela/before_edit.py"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|run_command)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ../.codela/before_edit.py"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ../.codela/before_edit.py",
+        "timeout": 60
+      }
+    ]
+  }
+}
