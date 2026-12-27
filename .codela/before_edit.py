@@ -111,13 +111,6 @@ HEREDOC = re.compile(r"""<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1""")
 QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")   # quoted text in a shell command
 INTERPRETER = re.compile(r"(?:^|[\s/])(?:python[0-9.]*|node|deno|bun|ruby|perl|bash|sh|zsh)(?:\s|$)")
 SEPARATOR = re.compile(r"&&|\|\||;|\||\(|\n")   # between commands: the here-document belongs to the last one
-# Pause only when the change clearly does what a lesson is about: it contains one of the lesson's specific code words
-# (`strong_hits`). Replaying Codela's own last 80 changes (Dec 2026), the old rule paused on 203 file edits, half of them
-# with no lesson matching the change; this one pauses on 40, about 8 in 10 of them relevant (a hand check of samples).
-STRONG_MIN_LEN = 6        # "start", "own", "regression"… say nothing
-STRONG_MAX_LESSONS = 2    # a code word in many lessons' keys says little about any one of them
-STRONG_MAX_FILES = 4      # used in more code files than this (git grep): touching it says little either
-CODE_SHAPE = re.compile(r"[_.(]|[a-z][A-Z]|^/?[\w-]+/[\w-]+|[A-Z]{3,}")   # snake_case, dotted, camelCase, a route, CONST
 # A shell command writes a file it names only when the file is where its output goes or what a writing tool changes:
 # a command that only mentions it (a prompt, a grep, a cat) reads it.
 REDIRECT = re.compile(r"(?<![0-9&])>>?\s*(['\"]?)([^\s'\";&|)]+)\1")
@@ -270,35 +263,6 @@ def segments(command):
     return [x for x in out if x.strip()]
 
 
-def spread(key, root, cache):
-    """In how many code files the word appears (git grep; lesson files, docs and tests left out). Cached per session.
-    No git, or too slow: 0, so the word still counts (a missed pause costs more than an extra one)."""
-    if key in cache:
-        return cache[key]
-    try:
-        out = subprocess.run(["git", "grep", "-l", "-F", "-e", key, "--", ".", ":!.codela", ":!*.md", ":!*.mdx"],
-                             cwd=root, capture_output=True, text=True, timeout=2).stdout
-        n = sum(1 for f in out.splitlines() if f and not NOT_CODE.search(f))
-    except Exception:
-        n = 0
-    cache[key] = n
-    return n
-
-
-def strong_hits(lesson, text, root, lesson_count, own, cache):
-    """The lesson's specific code words the change contains: long enough, shaped like code, not the edited file's own
-    name, in few lessons' keys and few code files. Any → the change is about what the lesson is about."""
-    hits = []
-    for k in lesson.get("keys") or []:
-        if not isinstance(k, str) or len(k.strip("/")) < STRONG_MIN_LEN or k in own:
-            continue
-        if lesson_count.get(k, 0) > STRONG_MAX_LESSONS or not CODE_SHAPE.search(k) or score({"keys": [k]}, text) <= 0:
-            continue
-        if spread(k, root, cache) <= STRONG_MAX_FILES:
-            hits.append(k)
-    return hits
-
-
 def stem(w):
     for suf in ("ing", "ed", "es", "s"):
         if len(w) > len(suf) + 3 and w.endswith(suf):
@@ -321,7 +285,6 @@ def words_of(text):
 
 
 GENERIC_STEMS = {stem(w) for w in GENERIC}
-STOP_STEMS = {stem(w) for w in STOP}
 
 
 def page_words(page):
@@ -814,70 +777,24 @@ def fix_usage(session, data):
 
 
 def finish(data):
-    """Stop: before the agent finishes, Codela's check of this request's change (`engine_pick`), when it wasn't already
-    checked before a push. The stop is blocked once with what it found; a Stop that comes from that (stop_hook_active)
-    finishes. When the check can't answer (no network, not turned on), the hook's own rule: the check questions of the
-    lessons it listed in this session that are about a changed file, only when the change's code lines hold one of the
-    lesson's specific code words (`strong_hits`), closest first, at most STOP_AT_ONCE, each once per session."""
+    """Stop: before the agent finishes, Codela's check of this request's change (`engine_pick`), when it wasn't already checked before a push,
+    or its answer when that push didn't wait for it. The stop is blocked once with what it found; a Stop that comes from that
+    (stop_hook_active) finishes. When Codela can't answer (no network, not turned on), nothing is asked: lessons picked here by shared words were
+    right about one time in six (evals/public-repo, evals/real-use), and until Dec 26, 2026 they were asked instead."""
     session = str(data.get("session_id") or "")
     if data.get("stop_hook_active"):
         return said(session, data, recheck(session, data))
     path = done_path(session)
-    if read_state(path).get("verify"):       # asked before a push: how that correction came out, then what's new since
-        first = recheck(session, data)
-    else:
-        first = ""
+    # asked before a push: how that correction came out, then what's new since
+    first = recheck(session, data) if read_state(path).get("verify") else ""
     state = read_state(path)
-    asked = set(state.get("asked") or [])
     written = state.get("written") if isinstance(state.get("written"), dict) else {}
-    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
-    roots = list(dict.fromkeys([repo_root(data)] + [r for r in written if isinstance(r, str)]))
-    engine = engine_pick(roots, state)
-    if engine is not None and engine[0] is not None:
-        pick, report, digest, root = engine
-        if not pick:
-            return said(session, data, first)
-        note_check(state, pick, digest, root)
-        return ask_checks(path, state, asked, pick, report, ENGINE_HEAD, "\n".join(x for x in (first, timeline(pick)) if x))
-    found, report = {}, ""
-    for root in roots:
-        edit = read_state(os.path.join(tempfile.gettempdir(), "codela-" + hashlib.sha1(
-            f"{session}:{root}".encode()).hexdigest()))
-        seen = {i for k in ("lessons", "listed", "before") for i in edit.get(k) or []} - asked
-        if not seen:
-            continue                 # nothing (new) was listed in this copy: nothing to ask, no git to run
-        anchors = read_state(os.path.join(root, ".codela", "anchors.json"))
-        files = anchors.get("files") if isinstance(anchors.get("files"), dict) else {}
-        about, in_lessons = {}, {}   # lessons about a changed file; how many lessons hold each code word
-        changed = {r for r in confirm_writes(root, written.get(root), state.get("bases"))
-                   + git_changed(root, state.get("since"), state.get("bases"))
-                   if isinstance(r, str) and CODE_EXT.search(r) and not NOT_CODE.search(r)}
-        if not changed:
-            continue
-        for rel, ls in files.items():
-            hit = any(c == rel or (rel.endswith("/") and c.startswith(rel)) for c in changed)
-            for l in ls if isinstance(ls, list) else []:
-                if not isinstance(l, dict) or not l.get("id"):
-                    continue
-                for k in set(l.get("keys") or []):
-                    in_lessons.setdefault(k, set()).add(l["id"])
-                if hit and l["id"] in seen and not l.get("imported") and str(l.get("check") or "").strip():
-                    about.setdefault(l["id"], l)
-        if not about:
-            continue
-        code, grep = change_code_text(root, changed, state.get("bases")), {}
-        count = {k: len(v) for k, v in in_lessons.items()}
-        own = {os.path.splitext(os.path.basename(r.rstrip("/")))[0] for r in changed}
-        for lid, l in about.items():
-            hits = strong_hits(l, code, root, count, own, grep)
-            if hits and lid not in found:    # else about this file, not about what changed in it
-                found[lid] = (-len(hits), -score(l, code), order.get(l.get("severity"), 4), len(found), l)
-                report = report or (anchors.get("report") if isinstance(anchors.get("report"), str) else "")
-    if not found:
+    engine = engine_pick(list(dict.fromkeys([repo_root(data)] + [r for r in written if isinstance(r, str)])), state)
+    pick, report, digest, root = engine or ([], "", "", "")
+    if not pick:
         return said(session, data, first)
-    pick = [l for *_, l in sorted(found.values(), key=lambda x: x[:4])][:STOP_AT_ONCE]
-    # once each, also those past the cap: the agent finishes next time
-    return ask_checks(path, state, asked | set(found), pick, report, CHECK_HEAD, first)
+    note_check(state, pick, digest, root)
+    return ask_checks(path, state, set(state.get("asked") or []), pick, report, ENGINE_HEAD, "\n".join(x for x in (first, timeline(pick)) if x))
 
 
 # Work leaves the agent's machine here: a push, or a pull request opened or merged with GitHub's tool. `git stash push`
@@ -925,7 +842,7 @@ def before_push(data, command, cwd):
     if engine is None:
         return False
     pick, report, digest, root = engine
-    if pick is None:               # Codela couldn't be reached: not asked again before every push of this request
+    if pick is None:               # no answer in time: not asked again before every push of this request, only when it finishes (`late`)
         state["no_answer"] = True
     elif digest:
         note_check(state, pick, digest, root)
@@ -979,46 +896,6 @@ def code_lines(lines):
     return out
 
 
-def changed_lines(diff):
-    """The lines a git diff adds or removes (inside its hunks: never the ---/+++ file headers)."""
-    out, in_hunk = [], False
-    for ln in diff.splitlines():
-        if ln.startswith("diff --git"):
-            in_hunk = False
-        elif ln.startswith("@@"):
-            in_hunk = True
-        elif in_hunk and ln[:1] in "+-":
-            out.append(ln[1:])
-    return out
-
-
-def change_code_text(root, changed, bases=None, limit=200000):
-    """This request's change to the files `changed`, its code lines only (`code_lines`): the lines added or removed
-    against the request's start (`base_of`) and new untracked files whole. Without git, the files' whole text."""
-    files = sorted(changed)[:FINISH_MAX_FILES]
-    lines, whole = [], files
-    try:
-        r = subprocess.run(["git", "diff", base_of(root, bases), "--", *files], cwd=root, capture_output=True,
-                           text=True, timeout=5)
-        if r.returncode == 0:
-            lines = changed_lines(r.stdout)
-            r = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "--", *files], cwd=root,
-                               capture_output=True, text=True, timeout=5)
-            whole = [x.strip() for x in r.stdout.splitlines() if x.strip()] if r.returncode == 0 else []
-    except Exception:
-        pass
-    for rel in whole:
-        try:
-            with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
-                lines += f.read(limit).splitlines()
-        except OSError:
-            continue
-    return "\n".join(code_lines(lines))[:limit]
-
-
-CHECK_HEAD = ("Codela: before you finish, check your change against these lessons from this repo's production history. "
-              "Answer each from your diff; if any answer is no, fix it first (one that isn't about your change: say so "
-              "in a line and finish):")
 ENGINE_HEAD = ("Codela: before you finish, check your change against these lessons from this repo's production history: "
             "Codela's check of your change says it may repeat them. Answer each from your diff; if any answer is no, fix "
             "it first (one that isn't about your change: say so in a line and finish):")
@@ -1036,6 +913,7 @@ FINISH_POLL = 1.5          # seconds between asks
 DEADLINE = time.time() + 45   # one run of this script never waits past it (Claude Code and OpenCode stop it soon after)
 FINISH_MAX_CHARS = 300000  # the change sent; Codela keeps the production files that fit its 60,000-character view
 FINISH_MAX_FILES = 50
+COPY_MAX_FILES = 200
 
 
 def ask_checks(path, state, asked, pick, report, head, notice="", push=False):
@@ -1061,11 +939,11 @@ def ask_checks(path, state, asked, pick, report, head, notice="", push=False):
     tell_codela([l["id"] for l in pick], "check")
 
 
-def change_diff(root, changed, bases=None):
+def change_diff(root, changed, bases=None, most=FINISH_MAX_FILES):
     """This request's change to the production code files `changed`, as a git diff: against the commit the request
     started from (`base_of`, so what Claude committed meanwhile is in it), and new untracked files in full. "" without
     git."""
-    files = sorted(changed)[:FINISH_MAX_FILES]
+    files = sorted(changed)[:most]
     out = ""
     try:
         r = subprocess.run(["git", "diff", base_of(root, bases), "--", *files], cwd=root, capture_output=True, text=True,
@@ -1089,13 +967,29 @@ def change_diff(root, changed, bases=None):
     return out[:FINISH_MAX_CHARS]
 
 
-def post_verify(report, diff, ids, changed):
+def this_copy(root, diff):
+    """{base, branch}: how Codela gets the repo as it is here, to read a change with the code around it: from GitHub at the commit this branch
+    left the main branch at, with the branch's own code changes since on top (`branch`, left out when that's the change itself). {} without one."""
+    base = main_base(root)
+    if not base:
+        return {}
+    try:
+        names = _git_out(root, "-c", "core.quotepath=off", "diff", "--name-only", "--no-renames", base)
+        new = _git_out(root, "-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard")
+        files = [f for f in dict.fromkeys(names.splitlines() + new.splitlines()) if CODE_EXT.search(f) and not NOT_CODE.search(f)]
+        branch = change_diff(root, files, {root: base, BRANCH_KEY + root: branch_of(root)}, COPY_MAX_FILES) if files else ""
+    except Exception:
+        return {}
+    return {"base": base, **({"branch": branch} if branch != diff else {})}
+
+
+def post_verify(report, diff, ids, changed, copy=None):
     """Codela's re-check of the lessons it asked about, on the change as it is now."""
     return post_finish(report, diff, body={"diff": diff, "only": list(ids)[:STOP_AT_ONCE], "changed": bool(changed),
-                                           "wait": True})
+                                           "wait": True, **(copy or {})})
 
 
-def post_finish(report, diff, body=None, asked=()):
+def post_finish(report, diff, body=None, asked=(), copy=None):
     """Codela's answer to "which lessons may this change repeat?" (the repo's report token, no redirects followed)."""
     import urllib.request
 
@@ -1104,7 +998,7 @@ def post_finish(report, diff, body=None, asked=()):
             return None
     # "wait": this hook can ask again, so Codela may take the time to confirm what its quick screen flagged
     # "asked": what this request was already asked, so Codela neither judges it again nor counts it as a new question
-    body = body or {"diff": diff, "wait": True, "asked": sorted(asked)[:50]}
+    body = body or {"diff": diff, "wait": True, "asked": sorted(asked)[:50], **(copy or {})}
     req = urllib.request.Request(FINISH_API, data=json.dumps(body).encode(), method="POST", headers={
         "X-Codela-Report": report, "Content-Type": "application/json", "User-Agent": "codela-before-edit/1"})
     with urllib.request.build_opener(NoRedirect).open(req, timeout=FINISH_TIMEOUT) as r:
@@ -1143,6 +1037,13 @@ def finish_answer(report, diff, post=None, done="lessons", asked=()):
     return answer
 
 
+def digest_of(diff):
+    """The same change, the same digest, committed or not: git words a new file it doesn't know yet in its own way."""
+    parts = re.split(r"(?m)^(?=diff --git )", diff)
+    return hashlib.sha1("\0".join(sorted("\n".join(x for x in p.splitlines() if not x.startswith(("index ", "@@ ", "\\ ")))
+                                         for p in parts)).encode()).hexdigest()
+
+
 def engine_change(roots, state, empty=False, skip=()):
     """(report token, diff, its hash, copy) of this request's change to production code, in the first copy of the repo
     whose anchors.json turns Codela's check on (`finish_check`: "engine") and whose change isn't one of `skip` (hashes
@@ -1158,7 +1059,7 @@ def engine_change(roots, state, empty=False, skip=()):
         changed = {r for r in confirm_writes(root, written.get(root), bases) + git_changed(root, since, bases)
                    if isinstance(r, str) and CODE_EXT.search(r) and not NOT_CODE.search(r)}
         diff = change_diff(root, changed, bases) if changed else ""
-        digest = hashlib.sha1(diff.encode()).hexdigest()
+        digest = digest_of(diff)
         if diff.strip() and digest not in skip:
             return report, diff, digest, root
         if diff.strip() or empty:
@@ -1178,8 +1079,13 @@ def engine_pick(roots, state):
     if not diff:
         return [], report, "", root       # checked already, before a push
     asked = set(state.get("asked_now") or [])
-    answer = finish_answer(report, diff, asked=asked)
+    late = state.pop("late", None)        # this very change, still being read when a push stopped waiting for it: ask for that answer
+    ticket = late.get("ticket") if isinstance(late, dict) and late.get("hash") == digest else None
+    answer = finish_answer(report, diff, post=(lambda: {"pending": ticket}) if ticket else
+                           (lambda: post_finish(report, diff, asked=asked, copy=this_copy(root, diff))))
     if not isinstance(answer, dict) or not isinstance(answer.get("lessons"), list):
+        if isinstance(answer, dict) and isinstance(answer.get("pending"), str):
+            state["late"] = {"ticket": answer["pending"], "hash": digest}
         return None, report, digest, root
     pick = []
     for l in answer["lessons"]:
@@ -1225,9 +1131,9 @@ def recheck(session, data):
     change = engine_change([pending["root"] if isinstance(pending.get("root"), str) else repo_root(data)], state, empty=True)
     if not change:
         return ""
-    report, diff, digest, _ = change
+    report, diff, digest, root = change
     changed = digest != pending.get("hash")
-    answer = finish_answer(report, diff, post=lambda: post_verify(report, diff, ids, changed), done="outcome")
+    answer = finish_answer(report, diff, post=lambda: post_verify(report, diff, ids, changed, this_copy(root, diff) if changed else None), done="outcome")
     if not isinstance(answer, dict) or answer.get("outcome") not in ("corrected", "still", "kept"):
         return ""
     stories = pending.get("stories") if isinstance(pending.get("stories"), dict) else {}
@@ -1566,7 +1472,7 @@ def handle(data, started):
     if event == "UserPromptSubmit":
         if NOTICE.match(str(data.get("prompt") or "")) or SPOKEN.match(str(data.get("prompt") or "")):
             return          # Claude Code's own notice (a background task finished…), not the person asking something
-        if str(data.get("prompt") or "").lstrip().startswith((CHECK_HEAD, ENGINE_HEAD)):
+        if str(data.get("prompt") or "").lstrip().startswith(ENGINE_HEAD):
             return          # the finish check's own question, which Gemini CLI and OpenCode send back as a message
         root = repo_root(data)
         try:
