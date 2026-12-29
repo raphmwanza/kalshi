@@ -4,6 +4,7 @@
     python3 .codela/lessons_for.py app/payments.py web/src/cart.ts
     python3 .codela/lessons_for.py --diff
     python3 .codela/lessons_for.py --fix <task id>
+    python3 .codela/lessons_for.py --start <task id>
 
 Prints the lessons about those files and how that code behaves in production (requests, speed, errors, database
 calls), both from .codela/anchors.json, which Codela keeps up to date: no key, no sign-in, no network. Codela records
@@ -26,6 +27,10 @@ removed, to answer from your diff; fix what's a no.
 `--fix <id>` prints one open production problem's task (a fix task, or one to look into), as Codela has it now, with the
 repo's report token from anchors.json (it reads that repo's open problems only; no key); without Codela, the copy in
 .codela/fixes/<id>.md. Codela's reminder names the id when it tells the agent about a problem this copy doesn't have yet.
+
+`--start <id>`, before you fix one: tells your teammates' agents that this one is being fixed, and tells you when somebody
+already started or its fix is already merged (`--anyway` when your person says to go on all the same). It sends the task's
+id and a hash that tells this copy of the repo from another; never a name.
 Standard library only. Managed by Codela (usecodela.com): edits here are replaced on the next update.
 """
 import importlib.util
@@ -39,6 +44,7 @@ import time
 
 API = "https://api.usecodela.com/mcp"
 PROBLEMS_API = "https://api.usecodela.com/api/agent/open-problems"
+START_API = "https://api.usecodela.com/api/agent/fix-start"
 TIMEOUT = 20
 DOCS = "https://usecodela.com/docs/agent-tools"   # signing in to the production_facts tool from a local agent
 # Where live numbers come from now: new keys aren't made any more (Dec 2026), so never send an agent to set one up.
@@ -198,6 +204,54 @@ def fix_task(task_id, root):
             text = text.split("\n\n", 1)[1]
         return text.strip() + ("\n\n(From this copy of the repo: " + why + ".)" if why else "")
     return f"Codela: no task {task_id} here" + (f" ({why})." if why else ".")
+
+
+def copy_id(root):
+    """Tells this copy of the repo from a teammate's, and nothing else about it: a hash. The agent Codela's Autopilot started runs in GitHub Actions."""
+    import hashlib
+    import socket
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return "autopilot"
+    return hashlib.sha1("|".join([socket.gethostname(), os.path.realpath(root), _git(root, "config", "user.email")]).encode()).hexdigest()[:16]
+
+
+def ago(minutes):
+    return ("just now" if minutes < 2 else f"{minutes} minutes ago" if minutes < 90 else f"{round(minutes / 60)} hours ago" if minutes < 2880
+            else f"{round(minutes / 1440)} days ago")
+
+
+def start_fix(task_id, root, anyway=False):
+    """About to fix one of Codela's tasks: is somebody on it already? If not, the team's other agents are told that this one is."""
+    if not re.fullmatch(r"[0-9a-f]{8}", task_id or ""):
+        return "Codela: a task id is 8 letters and digits, e.g. `python3 .codela/lessons_for.py --start 1a2b3c4d`."
+    line = f"`Codela-fix: {task_id}`"
+    try:
+        with open(os.path.join(root, ".codela", "anchors.json"), encoding="utf-8") as f:
+            token = json.load(f).get("report") or ""
+        import urllib.request
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):   # the token goes to api.usecodela.com and nowhere else
+            def redirect_request(self, *a, **k):
+                return None
+        req = urllib.request.Request(START_API, data=json.dumps({"id": task_id, "who": copy_id(root), "anyway": anyway}).encode(), headers={
+            "X-Codela-Report": token, "Content-Type": "application/json", "User-Agent": "codela-lessons-for/1"})
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=TIMEOUT) as r:
+            got = json.loads(r.read().decode() or "{}")
+    except Exception as e:
+        if getattr(e, "code", None) == 404:
+            return (f"Codela: task {task_id} isn't open any more (fixed, or production recovered). Don't start on it: tell the person you're working with.")
+        return f"Codela couldn't be reached, so your teammates' agents don't know. Go on, and put {line} in the pull request."
+    if got.get("yours") is True:
+        return (f"Codela: this one is yours. Your teammates' agents hear that it's being fixed. Put {line} in the pull request: that keeps it yours "
+                "(without a pull request, for 2 hours).")
+    if got.get("merged") is not None:
+        return (f"Codela: a fix for this was already merged{' (#%s)' % got['merged'] if got['merged'] else ''}, and Codela is checking production. "
+                "Don't fix it again: tell the person you're working with.")
+    if got.get("yours") is not False:
+        return f"Codela gave no clear answer. Go on, and put {line} in the pull request."
+    pr = f": pull request #{int(got['pr'])}" if got.get("pr") else ""
+    return (f"Codela: somebody else on the team started on this {ago(int(got.get('minutes') or 0))}{pr}. Don't start a second fix. Tell the person "
+            f"you're working with, and ask whether to go on anyway; only if they say so: `python3 .codela/lessons_for.py --start {task_id} --anyway`.")
 
 
 def _git(root, *args):
@@ -438,6 +492,9 @@ def diff_check(root, files):
 def main(argv):
     if argv[:1] == ["--fix"]:
         print(fix_task(argv[1] if len(argv) > 1 else "", repo_root()))
+        return
+    if argv[:1] == ["--start"]:
+        print(start_fix(argv[1] if len(argv) > 1 else "", repo_root(), "--anyway" in argv))
         return
     if argv[:1] == ["--diff"]:
         root = repo_root()
