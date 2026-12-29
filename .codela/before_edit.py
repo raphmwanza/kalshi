@@ -125,7 +125,10 @@ SEPARATOR = re.compile(r"&&|\|\||;|\||\(|\n")   # between commands: the here-doc
 REDIRECT = re.compile(r"(?<![0-9&])>>?\s*(['\"]?)([^\s'\";&|)]+)\1")
 WRITE_TOOL = re.compile(r"\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\b(cp|mv|dd|truncate|patch|ed|ex|install|rsync)\b|"
                         r"\bgit\s+(apply|checkout|restore)\b|\bapply_patch\b")
-LEADING_CD = re.compile(r"""^\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)""")
+LEADING_CD = re.compile(r"""^\s*cd[ \t]+("[^"]+"|'[^']+'|[^\s;&|]+)[ \t]*(?:&&|;|\n)""")
+# A name given a plain value as a command's first step (`W=/tmp/copy;`), and its use ($W, ${W}). Nothing worked out by the shell: $(…), `…`.
+ASSIGNS = re.compile(r"""^\s*(?:export[ \t]+)?([A-Za-z_]\w*)=("(?:[^"\\`$]|\$(?!\())*"|'[^']*'|(?:[^\s;&|"'\\`$()]|\$(?!\())*)[ \t]*(?:&&|;|\n)""")
+VARIABLE = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})")
 # The files a Codex patch touches: "*** Update File: path", "*** Add File: …", "*** Delete File: …", "*** Move to: …".
 PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$", re.M)
 # Source code, for the briefing's recall at the first code write (`code_written`): not config, data or text.
@@ -163,12 +166,32 @@ def checkout_of(path):
         d = up
 
 
+def spelled_out(command):
+    """The command with the names it gives a value at its start written out: `W=/tmp/copy; cd $W/app && …` starts with `cd /tmp/copy/app`. Only
+    plain values, and only in those first steps. An agent that keeps its copies' folder in a name wrote and pushed there unseen: a quarter
+    of the writing commands of one of Codela's own sessions (Dec 28, 2026)."""
+    known, rest = {}, command
+
+    def fill(text):
+        return VARIABLE.sub(lambda m: known.get(m.group(1) or m.group(2), m.group(0)), text)
+
+    while True:
+        m = ASSIGNS.match(rest)
+        if not m:
+            break
+        value, rest = m.group(2), rest[m.end():]
+        known[m.group(1)] = value[1:-1] if value[:1] == "'" else fill(value.strip('"'))
+    return fill(rest) if known else command
+
+
 def leading_cd(command, cwd):
     """Where a command's relative paths point when it starts with `cd <dir> &&` (agents do this all the time)."""
     m = LEADING_CD.match(command or "")
     if not m:
         return cwd
     target = os.path.expanduser(m.group(1).strip("'\""))
+    if "$" in target or "`" in target:
+        return cwd                       # a folder only the shell knows: as if the command didn't say one
     return os.path.abspath(os.path.join(cwd, target))
 
 
@@ -423,7 +446,7 @@ def shown_state(path):
     """What this session was already shown (the edit reminder's or the briefing's state). When Claude Code has since
     summarised the conversation to make room, the agent no longer has it in front of it, so it starts again: the next
     time a file is opened its lessons are listed once more. `before`: what was shown before that, for the check before
-    it finishes. `upto`: how much of the transcript was looked at."""
+    it finishes. `upto`: how much of the transcript was looked at. `summed`: how often that happened (Look.after_summary)."""
     state = read_state(path)
     if not TRANSCRIPT:
         return state
@@ -447,6 +470,7 @@ def shown_state(path):
             state["before"] = sorted(set(state.get("before") or []) | set(state.get("listed") or [])
                                      | set(state.get("lessons") or []))
             state["files"], state["lessons"], state["listed"], state["facts"] = [], [], [], []
+            state["summed"] = int(state.get("summed") or 0) + 1
         if found or size - start > 1 << 22:   # kept, so the same stretch isn't read again at every edit
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(state, f)
@@ -896,7 +920,8 @@ def ask_late(session, about, report, push=False):
         return False
     one = len(about) == 1
     reason = "\n".join([LATE_HEAD.format(what="something" if one else "these things", it="it" if one else "them", then=(
-        "Then run the same command again." if push else "Then finish."))] + about_lines(about))
+        "Then run the same command again." if push else "Then finish."), todo="do or say about it" if CLAUDE else "change")] + about_lines(about)
+        + ([] if CLAUDE else [TELL.format(n=_n(len(about), "production lesson"))]))
     emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}} if push
          else {"decision": "block", "reason": reason})
     REPORT = report
@@ -951,11 +976,11 @@ ENGINE_HEAD = ("Codela: before you finish, check your change against these lesso
             "it first (one that isn't about your change: say so in a line and finish):")
 LATE_HEAD = ("Codela read your change. This repo learned {what} in production about what you changed, and you haven't seen {it} yet. Check your "
              "change against {it} (the file has the evidence and ways to fix it) and correct it if it doesn't follow. If it already does, there is "
-             "nothing to do or say about it. {then}")
+             "nothing to {todo}. {then}")
 PUSH_HEAD = ("Codela held this push once: its check of your change says it makes a mistake this repo already learned from. Look "
              "at the place each one names; fix it if it's right (or say in a line why it isn't), then run the command again:")
-# Codex and Antigravity show the person nothing of Codela's own, so there the agent is asked to say it. Only with the
-# questions, so the line stands for a check that was really asked for.
+# Codex and Antigravity show the person nothing of Codela's own, so there the agent is asked to say it. Only when it was held to check its change
+# (`ask_checks`, `ask_late`), so the line stands for a check that was really asked for.
 TELL = ('If any of them was about your change, end your reply with one short line for the person, starting with "Codela:": '
         "that you checked this change against {n} from this repo, and what you found or fixed. Say only what you did. If "
         "none was about it, leave that line out.")
@@ -1249,6 +1274,12 @@ class Look:
         self.save()
         return list(found.values())
 
+    def after_summary(self, shown):
+        """Claude Code summarised the conversation since the last look (`shown`: `shown_state`): what the looks told the agent is gone from what it
+        has in front of it, so what this request wrote is looked at again from the start."""
+        if self.state.get("summed") != shown.get("summed"):
+            self.state.update(summed=shown.get("summed"), sent=[], dirty=True)
+
     def new_parts(self, piece):
         """What was written since the last look, as a diff: `piece`, the edit about to be made, and each changed file with a changed line no look
         has seen yet."""
@@ -1299,8 +1330,9 @@ def late_lessons(session, project, roots):
     answers still out and returns (the lessons the agent hasn't had, which it now counts as shown; Codela's report token). Once a request."""
     looks, done = [], read_state(done_path(session))
     for root in dict.fromkeys(roots) if done.get("told_late") != done.get("since") else ():
-        anchors, state = read_state(os.path.join(root, ".codela", "anchors.json")), read_state(shown_path(session, root))
+        anchors, state = read_state(os.path.join(root, ".codela", "anchors.json")), shown_state(shown_path(session, root))
         look, had = Look(session, root, anchors, project), set(state.get("listed") or []) | set(state.get("lessons") or [])
+        look.after_summary(state)
         if look.on:
             look.start("", True, had, last=True)
             looks.append((look, had, root))
@@ -1312,7 +1344,7 @@ def late_lessons(session, project, roots):
                 time.sleep(0.3)
             new = look.ready(had)
             if new:
-                state = read_state(shown_path(session, root))
+                state = shown_state(shown_path(session, root))
                 with open(shown_path(session, root), "w", encoding="utf-8") as f:
                     json.dump({**state, "listed": sorted(set(state.get("listed") or []) | {l["id"] for l in new})}, f)
                 about.update({l["id"]: l for l in new})
@@ -1494,11 +1526,22 @@ def live_problems(data, root, started):
         json.dump(state, f)
     if not isinstance(problems, list):
         return [], []
+    problems = [p for p in problems[:6] if isinstance(p, dict) and isinstance(p.get("id"), str) and TASK_ID.match(p["id"])
+                and isinstance(p.get("line"), str) and p["line"].strip()]
     known = set(state["local"]) | set(state.get("told") or [])
-    new = [p for p in problems[:6] if isinstance(p, dict) and isinstance(p.get("id"), str) and TASK_ID.match(p["id"])
-           and p["id"] not in known and isinstance(p.get("line"), str) and p["line"].strip()]
+    new = [p for p in problems if p["id"] not in known]
+    here = []      # ones the agent read about in .codela/lessons.md: only what that file can't know, once each
+    for p in problems:
+        if p["id"] in state["local"] and p["id"] not in (state.get("noted") or []):
+            note = whose(p, root, only_if_it_matters=True)
+            if note:
+                here.append(f"- Codela task {p['id']}, from the open problems in .codela/lessons.md: {note}.")
+                state["noted"] = sorted(set(state.get("noted") or []) | {p["id"]})
+    if here:
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump(state, f)
     if not new:
-        return [], []
+        return here, []
     state["told"] = sorted(set(state.get("told") or []) | {p["id"] for p in new})
     with open(state_path, "w", encoding="utf-8") as f:
         json.dump(state, f)
@@ -1507,14 +1550,43 @@ def live_problems(data, root, started):
              "repo since this copy of it was last updated (not in .codela/lessons.md here yet):"]
     for p in new:
         what = " ".join(p["line"].split())[:300]
-        lines.append(f"- {what} (Codela task {p['id']}" + (", not confirmed yet" if p.get("kind") == "look" else "") + ")")
+        note = whose(p, root)
+        lines.append(f"- {what} (Codela task {p['id']}" + (", not confirmed yet" if p.get("kind") == "look" else "") + ")" + (f": {note}" if note else ""))
     how = (f"`python3 .codela/lessons_for.py --fix {new[0]['id'] if one else '<id>'}` prints the full task"
            if os.path.exists(os.path.join(root, ".codela", "lessons_for.py"))
            else "`git pull` brings the full task into .codela/fixes/<id>.md")
     lines.append(f"Whatever the person asks, tell them about {'it' if one else 'them'} in a line or two at the start of "
                  "your reply, then do what they asked. Say it once, not in every reply. Fix one only when they ask (and "
                  f"one not confirmed yet: look into it first, and change no code until they agree): {how}.")
-    return lines, [p["id"] for p in new]
+    return lines + here, [p["id"] for p in new]
+
+
+AGENT_AUTHOR = re.compile(r"claude|codex|cursor|copilot|devin|jules|gemini|\bbot\b|\[bot\]", re.I)
+NOBODY_H = 4      # a problem open this long that nobody started on
+
+
+def whose(p, root, only_if_it_matters=False):
+    """What this person's agent should know beside the problem itself: that a teammate's agent is on it already, that it came from this person's own
+    change, or whose change it was. All but the first from this copy's own Git: Codela isn't told who anybody is. `only_if_it_matters`: only the
+    first two."""
+    on = p.get("on_it") if isinstance(p.get("on_it"), dict) else None
+    if on:
+        m = int(on.get("minutes") or 0)
+        since = f"{m} minutes ago" if 2 <= m < 90 else f"{round(m / 60)} hours ago" if m >= 90 else "just now"
+        return (f"somebody on the team is already fixing it (pull request #{int(on['pr'])})" if on.get("pr") else
+                f"somebody on the team started fixing it {since}") + ". Say so, and don't start a second fix"
+    sha, pr = str(p.get("sha") or ""), f" (#{int(p['pr'])})" if str(p.get("pr") or "").isdigit() else ""
+    if re.match(r"^[0-9a-f]{7,40}$", sha):
+        mail, _, name = _git_out(root, "log", "-1", "--format=%ae%n%an", sha).partition("\n")
+        me, my_name = _git_out(root, "config", "user.email"), _git_out(root, "config", "user.name")
+        if mail and (mail == me or name and name == my_name) and not AGENT_AUTHOR.search(f"{mail} {name}"):
+            return f"it came from this person's own change{pr}, so offer to fix it"
+        if only_if_it_matters:
+            return ""
+        if name and not AGENT_AUTHOR.search(f"{mail} {name}"):
+            who = " ".join(name.split())[:40]
+            return f"it came from {who}'s change{pr}" + (f", and nobody has started on it in {int(p['hours'])} hours" if int(p.get("hours") or 0) >= NOBODY_H else "")
+    return f"nobody has started on it in {int(p['hours'])} hours" if int(p.get("hours") or 0) >= NOBODY_H and not only_if_it_matters else ""
 
 
 RECENT_WORDS = {"fine": "fine", "together_fine": "fine (checked together with changes that went live minutes apart)",
@@ -1757,7 +1829,7 @@ def handle(data, started):
     command = args.get("command") or ""
     if isinstance(command, list):   # some shells hand the command over as arguments
         command = " ".join(str(c) for c in command)
-    command = str(command)
+    command = spelled_out(str(command))
     try:
         note_fix(SESSION, fix_written(args, command))
     except Exception:
@@ -1829,6 +1901,7 @@ def handle(data, started):
         return
     state_path = shown_path(session, root)
     state = shown_state(state_path)
+    look.after_summary(state)
     seen_files, seen = set(state.get("files") or []), set(state.get("lessons") or [])
     listed_before, seen_facts = set(state.get("listed") or []), set(state.get("facts") or [])
     new_facts = [r for r in fact_rels if r not in seen_facts]   # each file's production facts once per session
@@ -1853,7 +1926,7 @@ def handle(data, started):
                    "lessons": sorted(i for i in seen | {l.get("id") for l in wide} if i),
                    "listed": sorted(i for i in listed_before | {l.get("id") for l in listed + about} if i),
                    "facts": sorted(seen_facts | set(new_facts)), "before": state.get("before") or [],
-                   "upto": state.get("upto")}, f)
+                   "upto": state.get("upto"), "summed": state.get("summed")}, f)
     lines = []
     if about:
         lines.append("Codela read what you're writing. This repo learned " + ("something" if len(about) == 1 else "these things") + " in production "
