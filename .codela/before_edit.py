@@ -550,6 +550,13 @@ def branch_of(root):
     return _git_out(root, "symbolic-ref", "-q", "--short", "HEAD")
 
 
+def on_main(root):
+    """Is this copy on the repo's main branch itself? What's pushed from there never gets a pull request."""
+    here = branch_of(root)
+    ref = _git_out(root, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    return bool(here) and (here == ref.split("/", 1)[-1] if ref else here in ("main", "master"))
+
+
 def main_base(root):
     """Where this branch left the repo's main branch (the remote's default, else origin/main or origin/master), or ""."""
     ref = _git_out(root, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
@@ -896,7 +903,7 @@ def before_push(data, command, cwd):
     if not m and here == cwd:      # it doesn't say which copy: also the ones this request wrote in
         roots += [r for r in written if isinstance(r, str) and os.path.isdir(r) and r not in roots]
     late = late_lessons(session, repo_root(data), roots)
-    engine = engine_pick(roots, state)
+    engine = engine_pick(roots, state, push=bool(re.search(r"\bgit\b[^|;&]*\bpush\b", command)))
     if engine is None:
         return ask_late(session, *late(), push=True)
     pick, report, digest, root = engine
@@ -1145,7 +1152,7 @@ def engine_change(roots, state, empty=False, skip=()):
     return rest
 
 
-def engine_pick(roots, state):
+def engine_pick(roots, state, push=False):
     """(lessons to ask [{id, check, file, story}], report token, the change's hash, copy) from Codela's check of this
     request's change (app/finish_check.py): the lessons whose mistake it makes. None when no copy turns it on or nothing
     changed; the lessons are None when the check couldn't answer (a stop then goes by the hook's own rule, a push goes
@@ -1159,8 +1166,11 @@ def engine_pick(roots, state):
     asked = set(state.get("asked_now") or [])
     late = state.pop("late", None)        # this very change, still being read when a push stopped waiting for it: ask for that answer
     ticket = late.get("ticket") if isinstance(late, dict) and late.get("hash") == digest else None
+    main = {"main": True} if on_main(root) else {}      # no pull request will count it, so Codela is told when it's pushed: once a request
+    if main and push:
+        main["push"] = hashlib.sha1(f"{root}|{state.get('since')}".encode()).hexdigest()[:16]
     answer = finish_answer(report, diff, post=(lambda: {"pending": ticket}) if ticket else
-                           (lambda: post_finish(report, diff, asked=asked, copy=this_copy(root, diff))))
+                           (lambda: post_finish(report, diff, asked=asked, copy={**this_copy(root, diff), **main})))
     if not isinstance(answer, dict) or not isinstance(answer.get("lessons"), list):
         if isinstance(answer, dict) and isinstance(answer.get("pending"), str):
             state["late"] = {"ticket": answer["pending"], "hash": digest}
